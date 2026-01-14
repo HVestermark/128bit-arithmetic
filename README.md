@@ -1,5 +1,8 @@
-# uint128
-A 128bit unsigned class in c++ 
+# 128bit arithmetic class
+Contains 3 different classes implemented as 3 C++ header files:  
+  A 128bit unsigned integer class in c++  
+  A 128bit signed integer class in c++  
+  A 128bit floating-point class in c++ (adhere to the IEEE-754 standard)   
 
 # License
 This project is released under the MIT License (see LICENSE).
