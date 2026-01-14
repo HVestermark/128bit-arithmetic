@@ -1,4 +1,4 @@
-# 128bit arithmetic class
+# 128bit arithmetic classes
 Contains 3 different classes implemented as 3 C++ header files:  
   A 128bit unsigned integer class in c++  
   A 128bit signed integer class in c++  
