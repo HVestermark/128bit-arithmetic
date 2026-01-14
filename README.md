@@ -27,17 +27,17 @@ float128 → uint128
 ## Repository layout
 
 include/  
-uint128.h  
-int128.h  
-float128.h  
+	uint128.h  
+	int128.h  
+	float128.h  
 
 docs/  
-uint128.pdf  
-int128.pdf  
-float128.pdf  
+	uint128.pdf  
+	int128.pdf  
+	float128.pdf  
 
 examples/  
-main.cpp  
+	main.cpp  
 
 All three libraries are **header only**. There is no `src` directory and no library to link.
 
@@ -77,16 +77,16 @@ int main()
 
 ## Documentation
 
-The PDF manuals in the docs directory contain full API references and usage details:
-	•	docs/uint128.pdf
-	•	docs/int128.pdf
-	•	docs/float128.pdf
+The PDF manuals in the docs directory contain full API references and usage details:  
+	•	docs/uint128.pdf  
+	•	docs/int128.pdf  
+	•	docs/float128.pdf  
 
-These documents describe:
-	•	Public interfaces
-	•	Arithmetic and conversion rules
-	•	Special cases and error handling
-	•	Internal design notes
+These documents describe:  
+	•	Public interfaces  
+	•	Arithmetic and conversion rules  
+	•	Special cases and error handling  
+	•	Internal design notes  
 
 # License
 This project is released under the MIT License (see LICENSE).
