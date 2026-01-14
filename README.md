@@ -26,18 +26,18 @@ float128 → uint128
 
 ## Repository layout
 
-include/
-uint128.h
-int128.h
-float128.h
+include/  
+uint128.h  
+int128.h  
+float128.h  
 
-docs/
-uint128.pdf
-int128.pdf
-float128.pdf
+docs/  
+uint128.pdf  
+int128.pdf  
+float128.pdf  
 
-examples/
-main.cpp
+examples/  
+main.cpp  
 
 All three libraries are **header only**. There is no `src` directory and no library to link.
 
@@ -47,10 +47,10 @@ All three libraries are **header only**. There is no `src` directory and no libr
 
 To use the classes, add the `include` directory to your compiler include path and include the headers you need.
 
-example.cpp
-#include "uint128.h"
-#include "int128.h"
-#include "float128.h"
+example.cpp  
+#include "uint128.h"  
+#include "int128.h"  
+#include "float128.h"  
 
 ## Example
 
