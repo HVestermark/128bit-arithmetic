@@ -56,22 +56,23 @@ example.cpp
 
 The examples/main.cpp file demonstrates all three classes. A minimal illustration looks like this:
 
-#include <iostream>
-#include "uint128.h"
-#include "int128.h"
-#include "float128.h"
+#include <iostream>  
+#include "uint128.h"  
+#include "int128.h"  
+#include "float128.h"  
 
-int main()
-{
-    uint128 u = uint128(1) << 100;
-    int128  i = -123456789;
-    float128 x("3.141592653589793238462643383279502884");
-
-    float128 y = sqrt(x) + float128(1) / x;
+int main()  
+{  
+    uint128 u = uint128(1) << 100;  
+    int128  i = -123456789;  
+    float128 x("3.141592653589793238462643383279502884");  
+	
+    float128 y = sqrt(x) + float128(1) / x;  
 
     std::cout << "uint128  = " << u << "\n";
     std::cout << "int128   = " << i << "\n";
     std::cout << "float128 = " << y.toString() << "\n";
+
 }
 
 ## Documentation
