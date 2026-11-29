@@ -42,6 +42,15 @@
  * 01.04    HVE/21-Jul-2025 Fixed a bug in the divsion of 128bits with 64bits.
  * 01.05    HVE/26-Jul-2025 Added the missing ! operator, plus added some more constructions and conversions
  * 01.06    HVE/09-Aug-2025 add numeric_limits<uint128> support and henerally clean up of the code
+ * 01.07    HVE/19-Nov-2026 Fixed uint128 * uint64_t, which did not wrap modulo 2^128 when the product overflowed
+ *                          (the upper word of _high * rhs was added to the result). This also affected
+ *                          uint128 * uint128 when one operand is below 2^64.
+ *                          Fixed multiply_128x128(): the carry of the middle sum was added at bit 128 instead of bit 192.
+ *                          Fixed bit_length() and log2() for values below 2^64.
+ *                          gcd() and lcm() take their arguments by value (they changed the caller's values, so lcm()
+ *                          was wrong), and the binary gcd removes trailing zeros from the reduced operand (it could
+ *                          loop about a/b times).
+ *                          Conversion to double and float is correctly rounded (it rounded the two words separately).
  * 
  * End of Change Record
  * --------------------------------------------------------------------------
@@ -49,7 +58,7 @@
 
 
 /* define version string */
-static char _VUINT128_[] = "@(#)uint128.h 01.06 -- Copyright (C) Henrik Vestermark";
+[[maybe_unused]] static char _VUINT128_[] = "@(#)uint128.h 01.07 -- Copyright (C) Henrik Vestermark";
 
 #include <iostream>
 #include <iomanip>
@@ -58,6 +67,7 @@ static char _VUINT128_[] = "@(#)uint128.h 01.06 -- Copyright (C) Henrik Vesterma
 #include <string>
 #include <sstream>
 #include <limits>
+#include <cmath>
 
 /// @brief Math utilities namespace
 /// @date 2025-05-03
@@ -101,7 +111,7 @@ private:
     /// @param hi Output reference receiving the upper 64 bits of the product.
     /// @param lo Output reference receiving the lower 64 bits of the product.
     /// @details Portable, branch-free school-book algorithm that performs four
-    ///          32 × 32 ? 64 multiplications and the required carry handling.
+    ///          32 ï¿½ 32 ? 64 multiplications and the required carry handling.
     static inline void mul64(uint64_t a, uint64_t b, uint64_t& hi, uint64_t& lo) {
         uint64_t a_lo = (uint32_t)a;
         uint64_t a_hi = a >> 32;
@@ -138,6 +148,16 @@ private:
         uint64_t p3 = a_hi * b_hi;
         uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF);
         return uint128(p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32), (mid << 32) | (p0 & 0xFFFFFFFF));
+    }
+
+    /// @brief The top 64 bits of a value with _high != 0, with bit 0 set if any bit below them is set (sticky bit).
+    /// @param sh Receives the number of bits below the top 64 bits (1..64).
+    /// @details Rounding the result to 53 or 24 bits rounds exactly as the full value would.
+    uint64_t top64_sticky(int& sh) const {
+        sh = 64 - clz64(_high);
+        if (sh == 64)                                   // a shift by 64 is undefined
+            return _high | (_low != 0 ? 1 : 0);
+        return (_high << (64 - sh)) | (_low >> sh) | ((_low << (64 - sh)) != 0 ? 1 : 0);
     }
 
 public:
@@ -223,18 +243,31 @@ public:
     explicit operator unsigned long long() const { return narrow_cast<unsigned long long>(); }
 
     /// @brief Convert to float (explicit).
-    /// @return Floating-point approximation (24-bit precision).
-    explicit operator float() const { return static_cast<float>(to_double()); }
+    /// @return The value rounded to nearest float (ties to even).
+    explicit operator float() const { return to_float(); }
 
     /// @brief Convert to double (explicit).
-    /// @return Floating-point approximation (53-bit precision).
+    /// @return The value rounded to nearest double (ties to even).
     explicit operator double() const { return to_double(); }
 
-    /// @brief Convert to double internally.
-    /// @return The double approximation of the uint128 value.
+    /// @brief Convert to double.
+    /// @return The value rounded to nearest double (ties to even).
+    /// @details The top 64 bits are converted with a sticky bit for all bits below them, so the value
+    ///          is rounded once. Converting the two words separately rounds twice.
     double to_double() const {
-        static constexpr double two64 = 18446744073709551616.0; // 2^64
-        return static_cast<double>(_high) * two64 + static_cast<double>(_low);
+        if (_high == 0) return static_cast<double>(_low);
+        int sh;
+        const uint64_t top = top64_sticky(sh);
+        return std::ldexp(static_cast<double>(top), sh);
+    }
+
+    /// @brief Convert to float.
+    /// @return The value rounded to nearest float (ties to even), as to_double().
+    float to_float() const {
+        if (_high == 0) return static_cast<float>(_low);
+        int sh;
+        const uint64_t top = top64_sticky(sh);
+        return std::ldexp(static_cast<float>(top), sh);
     }
 
 	/// @brief Assignment operator.
@@ -278,22 +311,11 @@ public:
         if ((rhs & (rhs - 1)) == 0)
             return *this << ctz64(rhs);
         
-        // General case: (_high * rhs << 64) + (_low * rhs)
-       
+        // General case: (_high * rhs << 64) + (_low * rhs), modulo 2^128.
+        // Only the low word of _high * rhs reaches the result; its upper word is above bit 128.
         uint64_t low_low, low_high;
         mul64(_low, rhs, low_high, low_low);
-		uint128 lowlow = mul64to128(_low, rhs); // compute low part
-
-        uint64_t high_low, high_high;
-        mul64(_high, rhs, high_high, high_low);
-		uint128 highhigh = mul64to128(_high, rhs); // compute high part
-
-        // Add low_high (carry) to high_low, propagate carry
-		// and add to high_high
-        uint64_t sum = high_low + low_high;
-        uint64_t carry = (sum<low_high) ? 1 : 0;
-        uint64_t result_high = high_high + sum + carry;
-        return uint128(result_high, low_low);
+        return uint128(_high * rhs + low_high, low_low);
     }
 
     /// @brief Multiplication operator. uint128 * uint128
@@ -729,13 +751,7 @@ public:
     /// @brief Get bit length of the number.
     /// @return Position of the highest set bit + 1 (0 if zero).
     int bit_length() const {
-        if (_high != 0) {
-            return 64 * 2 - clz();
-        }
-        else if (_low != 0) {
-            return 64 - clz();
-        }
-        return 0;
+        return 128 - clz();     // clz() counts all 128 bits and is 128 for zero
     }
 
     /// @brief Fused multiply-add: (*this) * a + b
@@ -781,7 +797,7 @@ public:
 /// @param a First positive number
 /// @param b Second positive number
 /// @return gcd(a, b)
-inline uint128 gcd(uint128& a, uint128& b) {
+inline uint128 gcd(uint128 a, uint128 b) {
     if (a == uint128(0)) return b;
     if (b == uint128(0)) return a;
 
@@ -792,12 +808,16 @@ inline uint128 gcd(uint128& a, uint128& b) {
     a >>= a.ctz();
     b >>= b.ctz();
 
+    // Both are odd. The difference of two odd numbers is even: remove its trailing zeros.
     while (a != b) {
-        if (a > b)
+        if (a > b) {
             a -= b;
-        else
+            a >>= a.ctz();
+        }
+        else {
             b -= a;
-        b >>= b.ctz();
+            b >>= b.ctz();
+        }
     }
 
     return a << shift;
@@ -807,7 +827,7 @@ inline uint128 gcd(uint128& a, uint128& b) {
 /// @param a First number
 /// @param b Second number
 /// @return Least common multiple of a and b
-inline uint128 lcm(uint128& a, uint128& b) {
+inline uint128 lcm(uint128 a, uint128 b) {
     if (a == uint128(0) || b == uint128(0))
         return uint128(0, 0);
 
@@ -845,7 +865,7 @@ inline void multiply_128x128(const uint128& a, const uint128& b, uint128& high, 
     // Step 4: high = p3 + (mid >> 64) + carries
     high = p3 + (mid >> 64);
     if (carry_mid)
-        high = high + uint128(1);
+        high = high + (uint128(1) << 64);   // the middle sum is at bit 64, so its carry is bit 192
     if (carry_low)
         high = high + uint128(1);
 }

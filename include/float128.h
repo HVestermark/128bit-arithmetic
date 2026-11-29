@@ -9,7 +9,7 @@
  *******************************************************************************
  *
  *
- *                       Copyright (c) 2025
+ *                       Copyright (c) 2025-2026
  *                       Henrik Vestermark
  *                       Denmark
  *
@@ -37,19 +37,63 @@
  * -------  ---------------	----------------------
  * 01.01	HVE/5-AUg 2025	Initial release
  * 01.02    HVE/9-Aug-2025  overloaded the numeric_limits<float128> to support
+ * 01.03    HVE/19-Nov-2026 +, -, *, / and sqrt are correctly rounded (round to nearest, ties to even) with
+ *                          overflow to +-inf, underflow to subnormals or zero, and subnormal operands.
+ *                          New private helpers unpack() and round_pack(). / uses a restoring division and
+ *                          sqrt an integer square root instead of Newton iterations. fma() rounds once.
+ *                          denorm_min * x and denorm_min / x no longer loop forever.
+ *                          Signed zeros: x - x = +0, 0/x and x/inf have the sign of the quotient,
+ *                          float128(-0.0) keeps the sign. sqrt(-inf) is NaN.
+ *                          NaN > x and NaN >= x are false.
+ *                          round() no longer uses trunc(x + 0.5) (wrong for 0.5 - 2^-114 with rounding),
+ *                          fmod(x, y) returns x when |x| < |y|.
+ *                          Portability: no extra qualification of members, no unsigned int(...) cast,
+ *                          <cmath> included, cos, tan, asin, acos, atan, atan2 inline.
+ * 01.04    HVE/19-Nov-2026 Exact conversions. float128(uint128/int128) rounds to nearest above 2^113.
+ *                          float128(double) handles subnormal doubles. Conversion to double and float
+ *                          rounds to nearest (with subnormal results); to char..long long goes through
+ *                          int128 instead of double (values outside the type are taken modulo 2^N,
+ *                          as for the unsigned types).
+ *                          float128(string) and operator>> convert exactly (big-integer arithmetic,
+ *                          correctly rounded, subnormals); "0" no longer recurses; an exponent too large
+ *                          gives +-inf or +-0 instead of an exception.
+ *                          toString() gives the correctly rounded 34 significant digits.
+ *                          FLOAT128_LN2 and FLOAT128_LN10 correctly rounded (were 1 and 2 ulp low).
+ *                          nan() is a quiet NaN (top fraction bit). numeric_limits<float128>: digits10 33,
+ *                          max_digits10 36, infinity(), quiet_NaN(), signaling_NaN(), min_exponent,
+ *                          max_exponent, min_exponent10, max_exponent10, is_bounded, is_modulo.
+ *                          ldexp and frexp handle subnormal arguments and results; fmod is exact;
+ *                          modf(+-inf) returns +-0, and a zero fractional part has the sign of x;
+ *                          nextafter steps by one encoding.
+ * 01.05    HVE/19-Nov-2026 exp, log, log10, log2, pow, sinh, cosh, tanh, asinh, acosh and atanh rewritten on a
+ *                          double-float128 core (hi + lo, about 226 bits, exact two_sum/two_prod via fma) with
+ *                          one rounding at the end: within 0.5 ulp plus a few 2^-100 ulp, subnormal results
+ *                          rounded once, accurate near 1 and for small arguments (no cancellation).
+ *                          Special values per C99 Annex F: log(+-0) = -inf, pow(NaN, 0) = pow(1, NaN) = 1,
+ *                          pow(-0, -odd) = -inf, sinh/cosh(+-inf), overflow to +-inf, tanh(large) = +-1.
+ *                          asinh, acosh and atanh are no longer static.
+ *                          sin, cos and tan: Payne-Hanek reduction with a 17152-bit 2/pi table (exact for
+ *                          every |x|) and Taylor series in double-float128; asin, acos, atan and atan2: one
+ *                          Newton correction of the double atan, cancellation-free forms near +-1; atan(+-inf)
+ *                          and atan2 special cases per C99 Annex F.
  *
  * End of Change Record
  * --------------------------------------------------------------------------
 */
 
 /* define version string */
-static char _VFLOAT128_[] = "@(#)float128.h 01.02 -- Copyright (C) Henrik Vestermark";
+[[maybe_unused]] static char _VFLOAT128_[] = "@(#)float128.h 01.05 -- Copyright (C) Henrik Vestermark";
 
 #pragma once
 #include "uint128.h"  // float128 run on top of the uint128 existing class
 #include "int128.h"
 
+#include <algorithm>
+#include <cmath>
 #include <string>
+#include <utility>
+#include <cstddef>
+#include <vector>
 #include <cstring>
 #include <cctype>
 #include <stdexcept>
@@ -68,6 +112,147 @@ enum float_class_t {
 };
 */
 
+/// @brief Minimal unsigned big integer for the exact decimal conversions (float128(string) and toString()).
+namespace float128_detail {
+    struct BigUInt {
+        std::vector<uint32_t> w;                        // little-endian 32-bit words, no leading zero words
+
+        BigUInt() {}
+        explicit BigUInt(const uint128& v) {
+            const uint64_t lo = v.low(), hi = v.high();
+            w = { uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32) };
+            trim();
+        }
+        void trim() { while (!w.empty() && w.back() == 0) w.pop_back(); }
+        bool is_zero() const { return w.empty(); }
+        /// @brief *this = *this * m + a
+        void mul_add(uint32_t m, uint32_t a) {
+            uint64_t carry = a;
+            for (uint32_t& x : w) { const uint64_t t = uint64_t(x) * m + carry; x = uint32_t(t); carry = t >> 32; }
+            if (carry != 0) w.push_back(uint32_t(carry));
+        }
+        void mul_pow10(long n) {
+            static const uint32_t p10[9] = { 1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u };
+            for (; n >= 9; n -= 9) mul_add(1000000000u, 0);
+            if (n > 0) mul_add(p10[n], 0);
+        }
+        void mul_pow5(long n) {
+            uint32_t p = 1;
+            for (; n >= 13; n -= 13) mul_add(1220703125u, 0);   // 5^13
+            for (; n > 0; --n) p *= 5;
+            if (p != 1) mul_add(p, 0);
+        }
+        /// @brief *this /= d, returns the remainder
+        uint32_t div_small(uint32_t d) {
+            uint64_t r = 0;
+            for (size_t i = w.size(); i-- > 0;) { const uint64_t t = (r << 32) | w[i]; w[i] = uint32_t(t / d); r = t % d; }
+            trim();
+            return uint32_t(r);
+        }
+        int bit_length() const {
+            if (w.empty()) return 0;
+            int n = 32 * int(w.size() - 1);
+            for (uint32_t t = w.back(); t != 0; t >>= 1) ++n;
+            return n;
+        }
+        void shl(int n) {
+            if (w.empty() || n <= 0) return;
+            const int words = n / 32, b = n % 32;
+            w.insert(w.begin(), size_t(words), 0u);
+            if (b != 0) {
+                uint32_t carry = 0;
+                for (size_t i = size_t(words); i < w.size(); ++i) { const uint32_t t = w[i]; w[i] = (t << b) | carry; carry = t >> (32 - b); }
+                if (carry != 0) w.push_back(carry);
+            }
+        }
+        void shr1() {
+            for (size_t i = 0; i < w.size(); ++i) w[i] = (w[i] >> 1) | (i + 1 < w.size() ? (w[i + 1] << 31) : 0u);
+            trim();
+        }
+        static int cmp(const BigUInt& a, const BigUInt& b) {
+            if (a.w.size() != b.w.size()) return a.w.size() < b.w.size() ? -1 : 1;
+            for (size_t i = a.w.size(); i-- > 0;)
+                if (a.w[i] != b.w[i]) return a.w[i] < b.w[i] ? -1 : 1;
+            return 0;
+        }
+        /// @brief *this -= b (requires *this >= b)
+        void sub(const BigUInt& b) {
+            uint64_t borrow = 0;
+            for (size_t i = 0; i < w.size(); ++i) {
+                const uint64_t bi = (i < b.w.size() ? b.w[i] : 0u) + borrow;
+                borrow = uint64_t(w[i]) < bi ? 1 : 0;
+                w[i] = uint32_t(uint64_t(w[i]) - bi);
+            }
+            trim();
+        }
+        /// @brief Bits [pos, pos + 32) (pos >= 0)
+        uint32_t get32(int pos) const {
+            const size_t k = size_t(pos) / 32;
+            const uint64_t lo = k < w.size() ? w[k] : 0u, hi = k + 1 < w.size() ? w[k + 1] : 0u;
+            return uint32_t(((hi << 32) | lo) >> (pos % 32));
+        }
+        /// @brief Bits [pos, pos + 128) as a uint128 (pos >= 0)
+        uint128 bits128(int pos) const {
+            return uint128((uint64_t(get32(pos + 96)) << 32) | get32(pos + 64), (uint64_t(get32(pos + 32)) << 32) | get32(pos));
+        }
+        /// @brief True if any bit below pos is set
+        bool any_below(int pos) const {
+            const size_t k = size_t(pos) / 32;
+            for (size_t i = 0; i < k && i < w.size(); ++i) if (w[i] != 0) return true;
+            return k < w.size() && pos % 32 != 0 && (w[k] << (32 - pos % 32)) != 0;
+        }
+        /// @brief *this >>= n
+        void shr(int n) {
+            if (n <= 0 || w.empty()) return;
+            const size_t words = size_t(n / 32);
+            const int b = n % 32;
+            if (words >= w.size()) { w.clear(); return; }
+            w.erase(w.begin(), w.begin() + std::ptrdiff_t(words));
+            if (b != 0)
+                for (size_t i = 0; i < w.size(); ++i) w[i] = (w[i] >> b) | (i + 1 < w.size() ? (w[i + 1] << (32 - b)) : 0u);
+            trim();
+        }
+        /// @brief Keep the low n bits
+        void keep_low(int n) {
+            const size_t words = size_t((n + 31) / 32);
+            if (w.size() > words) w.resize(words);
+            if (n % 32 != 0 && w.size() == words) w.back() &= (1u << (n % 32)) - 1u;
+            trim();
+        }
+        /// @brief *this * m
+        BigUInt mul128(const uint128& m) const {
+            const uint32_t mw[4] = { uint32_t(m.low()), uint32_t(m.low() >> 32), uint32_t(m.high()), uint32_t(m.high() >> 32) };
+            BigUInt r;
+            r.w.assign(w.size() + 4, 0u);
+            for (size_t i = 0; i < w.size(); ++i) {
+                uint64_t carry = 0;
+                for (size_t j = 0; j < 4; ++j) {
+                    const uint64_t t = uint64_t(w[i]) * mw[j] + r.w[i + j] + carry;
+                    r.w[i + j] = uint32_t(t);
+                    carry = t >> 32;
+                }
+                r.w[i + 4] = uint32_t(carry);
+            }
+            r.trim();
+            return r;
+        }
+        /// @brief Decimal digits (no leading zeros; "0" for zero)
+        std::string to_decimal() const {
+            if (w.empty()) return "0";
+            BigUInt t = *this;
+            std::vector<uint32_t> groups;                // base 10^9, least significant first
+            while (!t.is_zero()) groups.push_back(t.div_small(1000000000u));
+            std::string out = std::to_string(groups.back());
+            for (size_t i = groups.size() - 1; i-- > 0;) {
+                const std::string g = std::to_string(groups[i]);
+                out.append(9 - g.size(), '0');
+                out += g;
+            }
+            return out;
+        }
+    };
+} // namespace float128_detail
+
 class float128 {
 private:
     // IEEE 754 binary128 Format(128 - bit Float)
@@ -84,77 +269,52 @@ private:
 
     uint128 bits;
 
-    // Convert to double (approximate)
-    /// @brief Converts the float128 value to a double (approximate).
-    ///
-    /// This method handles special values (NaN, Inf, Zero) and approximates
-    /// normal/subnormal float128 values using the top 53 bits of the significand.
-    ///
-    /// @return Closest representable double.
+    /// @brief round(sig / 2^shift) to nearest, ties to even (sig < 2^113, shift >= 1).
+    static uint128 round_shift(const uint128& sig, int shift) {
+        if (shift > 113) return uint128(0);
+        const uint128 q = sig >> shift, rem = sig - (q << shift), half = uint128(1) << (shift - 1);
+        return (rem > half || (rem == half && q.is_odd())) ? q + uint128(1) : q;
+    }
+
+    /// @brief Encoding without the sign of |*this| (finite, nonzero) rounded to nearest in a binary format with
+    ///        p significand bits and exponent range [emin, emax] (bias emax): double 53/-1022/1023, float 24/-126/127.
+    /// @details Subnormal results and overflow to inf (all-ones exponent field) included.
+    uint64_t to_narrow(int p, int emin, int emax) const {
+        int32_t e;
+        uint128 sig;
+        unpack(e, sig);
+        const int32_t E = e - EXPONENT_BIAS;            // |x| = sig / 2^112 * 2^E
+        if (E > emax) return uint64_t(2 * emax + 1) << (p - 1);
+        int shift = 113 - p;
+        if (E < emin) shift += int(std::min<int32_t>(emin - E, 200));
+        const uint64_t m = round_shift(sig, shift).low();
+        if (E < emin) return m;                         // subnormal (m == 2^(p-1) is the smallest normal)
+        return (uint64_t(E + emax - 1) << (p - 1)) + m; // a carry out of m moves into the exponent field
+    }
+
+    /// @brief Converts the float128 value to a double, rounded to nearest (ties to even).
     double to_double() const {
-        uint64_t result_bits = 0;
-
-        // Extract sign
-        bool sign = uint64_t(bits >> 127) != 0;
-        if (sign)
-            result_bits |= (1ULL << 63);
-
-        // Extract exponent and fraction
-        uint16_t exp_q128 = uint16_t(bits >> 112) & 0x7FFF;
-        uint128 frac_q128 = bits & ((uint128(1) << 112) - uint128(1));
-
-        if (exp_q128 == 0x7FFF) {
-            // NaN or Inf
-            if (frac_q128 == uint128(0)) {
-                result_bits |= (0x7FFULL << 52); // Inf
-            }
-            else {
-                result_bits |= (0x7FFULL << 52) | 1; // Quiet NaN
-            }
-            double result;
-            std::memcpy(&result, &result_bits, sizeof(double));
-            return result;
-        }
-
-        if (exp_q128 == 0 && frac_q128 == uint128(0)) {
-            // Zero
-            double result;
-            std::memcpy(&result, &result_bits, sizeof(double));
-            return result;
-        }
-
-        // Handle normalized and subnormal numbers
-        int64_t exp = int64_t(exp_q128) - 16383 + 1023;
-
-        uint128 sig = frac_q128;
-        if (exp_q128 != 0)
-            sig |= (uint128(1) << 112); // restore implicit 1
-
-        // Align to 53 bits (1 + 52), round-down (truncation)
-        sig >>= (112 - 52);
-        uint64_t frac = static_cast<uint64_t>(sig & uint128((1ULL << 52) - 1));
-
-        if (exp <= 0) {
-            // Underflow to subnormal or zero
-            if (exp < -52) {
-                frac = 0; // too small, flush to zero
-            }
-            else {
-                frac >>= (-exp + 1);
-            }
-            exp = 0;
-        }
-        else if (exp >= 0x7FF) {
-            // Overflow to Inf
-            result_bits |= (0x7FFULL << 52);
-            frac = 0;
-        }
-
-        result_bits |= (uint64_t(exp) & 0x7FF) << 52;
-        result_bits |= frac;
-
+        uint64_t r;
+        if (is_nan()) r = 0x7FF8000000000000ull;
+        else if (is_inf()) r = 0x7FF0000000000000ull;
+        else if (is_zero()) r = 0;
+        else r = to_narrow(53, -1022, 1023);
+        if (sign()) r |= uint64_t(1) << 63;
         double result;
-        std::memcpy(&result, &result_bits, sizeof(double));
+        std::memcpy(&result, &r, sizeof(double));
+        return result;
+    }
+
+    /// @brief Converts the float128 value to a float, rounded to nearest (ties to even), with one rounding.
+    float to_float() const {
+        uint32_t r;
+        if (is_nan()) r = 0x7FC00000u;
+        else if (is_inf()) r = 0x7F800000u;
+        else if (is_zero()) r = 0;
+        else r = uint32_t(to_narrow(24, -126, 127));
+        if (sign()) r |= uint32_t(1) << 31;
+        float result;
+        std::memcpy(&result, &r, sizeof(float));
         return result;
     }
   
@@ -199,10 +359,10 @@ private:
 
     /// @brief Convert to int128 by truncation (no-throw, saturating).
     /// @details
-    ///  • Truncates toward zero.  
-    ///  • NaN/+-Inf -> 0.  
-    ///  • Positive overflow clamps to INT128_MAX.  
-    ///  • Negative overflow clamps to INT128_MIN (exact ?2^127 maps to INT128_MIN).
+    ///  ï¿½ Truncates toward zero.  
+    ///  ï¿½ NaN/+-Inf -> 0.  
+    ///  ï¿½ Positive overflow clamps to INT128_MAX.  
+    ///  ï¿½ Negative overflow clamps to INT128_MIN (exact ?2^127 maps to INT128_MIN).
     /// @return Signed 128-bit integer result.
     int128 to_int128() const noexcept {
         // Special cases
@@ -235,7 +395,7 @@ private:
             if (e > 127)   // magnitude strictly greater than 2^127
                 return std::numeric_limits<int128>::min();
             if (e == 127) {
-                // Only exactly -2^127 is representable: that’s 1.0 * 2^127
+                // Only exactly -2^127 is representable: thatï¿½s 1.0 * 2^127
                 // i.e., normal with zero fraction: sig == IMPLICIT_ONE
                 const bool is_exact_power = (eb != 0) && (frac == uint128(0));
                 if (!is_exact_power) return std::numeric_limits<int128>::min();
@@ -272,6 +432,120 @@ private:
         }
     }
 
+    // --------------------------------------------------------------------
+    // Helpers for correctly rounded arithmetic
+    // --------------------------------------------------------------------
+
+    /// @brief Unpack a finite, nonzero value into a 113-bit significand with bit 112 set and a biased exponent.
+    /// @details value = sig * 2^(e - EXPONENT_BIAS - 112). A subnormal is normalized, so e can be 0 or negative.
+    void unpack(int32_t& e, uint128& sig) const {
+        e = exponent();
+        sig = mantissa();
+        if (e == 0) {                                   // subnormal: normalize
+            const int s = sig.clz() - 15;
+            sig <<= s;
+            e = 1 - s;
+        }
+        else
+            sig |= IMPLICIT_ONE;
+    }
+
+    /// @brief x >> n, with bit 0 set if any shifted-out bit was set (sticky bit).
+    static uint128 shift_right_jam(const uint128& x, int n) {
+        if (n <= 0) return x;
+        if (n >= 128) return uint128(x.is_zero() ? 0u : 1u);
+        const uint128 r = x >> n;
+        return (r << n) != x ? (r | uint128(1)) : r;
+    }
+
+    /// @brief Round and pack: value = sig / 2^127 * 2^(exp - EXPONENT_BIAS), sig has bit 127 set.
+    /// @details The low 15 bits of sig are the round bits; bit 0 includes the sticky bit of anything lost
+    ///          before. Rounds to nearest, ties to even. Gives +-inf on overflow and a subnormal or zero
+    ///          when exp is below the normal range.
+    static float128 round_pack(bool sign, int32_t exp, uint128 sig) {
+        if (exp >= 0x7FFF) return infinity(sign);
+        if (exp < 1) {                                  // subnormal: same scale as exponent 1
+            sig = shift_right_jam(sig, 1 - exp);
+            exp = 1;
+        }
+        uint128 m = sig >> 15;                          // 113 bits (fewer for a subnormal)
+        const uint64_t r = sig.low() & 0x7FFF;
+        if (r > 0x4000 || (r == 0x4000 && m.is_odd()))
+            ++m;
+        // (exp - 1) << 112 plus m including its leading bit: a carry out of m (m == 2^113) or a subnormal
+        // rounded up to 2^112 moves into the exponent field; at the top it gives the encoding of inf.
+        float128 result;
+        result.bits = (uint128(uint64_t(exp - 1)) << 112) + m;
+        if (sign) result.bits |= SIGN_BIT;
+        return result;
+    }
+
+    // 256-bit helpers for fma (hi, lo)
+    static void shift_right_jam256(uint128& hi, uint128& lo, int n) {
+        if (n <= 0) return;
+        if (n >= 256) {
+            const bool nz = !hi.is_zero() || !lo.is_zero();
+            hi = uint128(0); lo = uint128(nz ? 1u : 0u);
+            return;
+        }
+        bool sticky;
+        if (n >= 128) {
+            sticky = !lo.is_zero() || !(hi << (256 - n)).is_zero();
+            lo = hi >> (n - 128);
+            hi = uint128(0);
+        }
+        else {
+            sticky = !(lo << (128 - n)).is_zero();
+            lo = (lo >> n) | (hi << (128 - n));
+            hi >>= n;
+        }
+        if (sticky) lo |= uint128(1);
+    }
+    static void shift_left256(uint128& hi, uint128& lo, int n) {
+        if (n <= 0) return;
+        if (n >= 128) { hi = lo << (n - 128); lo = uint128(0); return; }
+        hi = (hi << n) | (lo >> (128 - n));
+        lo <<= n;
+    }
+
+    /// @brief The value v * 2^scale, rounded to nearest (v may use all 128 bits). v == 0 gives +-0.
+    static float128 from_scaled(bool sign, const uint128& v, int32_t scale) {
+        if (v.is_zero()) return float128(sign, 0, uint128(0));
+        const int lz = v.clz();
+        return round_pack(sign, (127 - lz) + scale + EXPONENT_BIAS, v << lz);
+    }
+
+    /// @brief The value D * 10^t (D has ndigits decimal digits), rounded to nearest.
+    static float128 from_decimal(bool sign, float128_detail::BigUInt D, long t, long ndigits) {
+        using float128_detail::BigUInt;
+        if (D.is_zero()) return float128(sign, 0, uint128(0));
+        const long mag = t + ndigits - 1;               // 10^mag <= value < 10^(mag + 1)
+        if (mag > 4932) return infinity(sign);          // above 1e4933 > FLOAT128_MAX
+        if (mag < -4967) return float128(sign, 0, uint128(0));  // below 1e-4966 < denorm_min / 2
+        if (t >= 0) {                                   // an integer
+            D.mul_pow10(t);
+            const int L = D.bit_length();
+            if (L <= 128) return from_scaled(sign, D.bits128(0), 0);
+            uint128 top = D.bits128(L - 128);
+            if (D.any_below(L - 128)) top |= uint128(1);   // sticky bit
+            return from_scaled(sign, top, L - 128);
+        }
+        // D / 10^-t: q = floor(D * 2^k / M) has 116 or 117 bits; the remainder gives the sticky bit
+        BigUInt M(uint128(1));
+        M.mul_pow10(-t);
+        const int k = M.bit_length() - D.bit_length() + 116;
+        if (k > 0) D.shl(k); else M.shl(-k);
+        BigUInt T = M;
+        T.shl(117);
+        uint128 q(0);
+        for (int i = 117; i >= 0; --i) {
+            q <<= 1;
+            if (BigUInt::cmp(D, T) >= 0) { D.sub(T); q |= uint128(1); }
+            T.shr1();
+        }
+        if (!D.is_zero()) q |= uint128(1);              // sticky bit (well below the rounding position)
+        return from_scaled(sign, q, -k);
+    }
 
 public:
 
@@ -302,25 +576,7 @@ public:
     /// @brief Construct float128 from uint128.
     /// @param value The 128-bit unsigned integer to convert.
     explicit float128(const uint128& value) {
-        if (value.is_zero()) {
-            bits = uint128(0);
-            return;
-        }
-
-        int msb = 0;
-        for (int i = 127; i >= 0; --i) {
-            if (((value >> i) & uint128(1)) != uint128(0)) {
-                msb = i;
-                break;
-            }
-        }
-
-        int exponent = msb + EXPONENT_BIAS;
-        uint128 fraction = (value << (FRACTION_BITS - msb)) & ((uint128(1) << FRACTION_BITS) - uint128(1));
-
-        bits = (uint128(0) << SIGN_BIT_POS) |
-            (uint128(exponent) << FRACTION_BITS) |
-            fraction;
+        bits = from_scaled(false, value, 0).bits;      // exact up to 2^113, rounded to nearest above
     }
 
     // Unsigned constructors
@@ -332,30 +588,10 @@ public:
 
     // Constructor from signed int128 
     explicit float128(const int128& value) {
-        if (value.is_zero()) {
-            bits = uint128(0);
-            return;
-        }
-
-        const bool sign = value < int128(0);
-        const uint128 abs_value = uint128( sign ? -value : value );
-
-        // Find position of most significant bit
-        int msb = 0;
-        for (int i = 127; i >= 0; --i) {
-            if (((abs_value >> i) & uint128(1)) != uint128(0)) {
-                msb = i;
-                break;
-            }
-        }
-
-        int exponent = msb + EXPONENT_BIAS;
-        uint128 fraction = (abs_value << (FRACTION_BITS - msb)) & ((uint128(1) << FRACTION_BITS) - uint128(1));
-
-        bits = (uint128(sign) << SIGN_BIT_POS) |
-            (uint128(exponent) << FRACTION_BITS) |
-            fraction;
-    }  
+        const bool negative = value.is_negative();
+        const uint128 u(value);                         // two's complement; the magnitude of INT128_MIN is 2^127
+        bits = from_scaled(negative, negative ? ~u + uint128(1) : u, 0).bits;
+    }
   
     // Unsigned constructors
     explicit float128(char value) : float128(int128(value)) {}
@@ -376,52 +612,19 @@ public:
     ///
     /// @param value The double value to convert.
     explicit float128(double value) {
-        // Handle signed zero
-        if (value == 0.0) {
-            bits = uint128(0);
+        uint64_t d;
+        std::memcpy(&d, &value, sizeof(double));
+        const bool negative = (d >> 63) != 0;
+        const int ed = int((d >> 52) & 0x7FF);
+        const uint64_t f = d & ((uint64_t(1) << 52) - 1);
+        if (ed == 0x7FF) {                              // inf or NaN
+            bits = f != 0 ? nan().bits : infinity().bits;
+            if (negative) bits |= SIGN_BIT;
             return;
         }
-
-        // Decode double bits
-        uint64_t d_bits;
-        std::memcpy(&d_bits, &value, sizeof(double));
-
-        bool sign = (d_bits >> 63) & 1;
-        int64_t exponent = (d_bits >> 52) & 0x7FF;
-        uint64_t fraction = d_bits & ((uint64_t(1) << 52) - 1);
-
-        // Handle special cases: NaN or Infinity
-        if (exponent == 0x7FF) {
-            uint128 exp_bits = uint128(0x7FFF) << 112; // All 1s exponent (binary128)
-            uint128 frac_bits = (fraction != 0) ? uint128(1) : uint128(0); // basic quiet NaN
-            bits = (uint128(sign) << 127) | exp_bits | frac_bits;
-            return;
-        }
-
-        // Handle denormal double (subnormal)
-        bool is_subnormal = (exponent == 0);
-        uint128 significand;
-
-        if (!is_subnormal) {
-            // Normal double: add implicit leading 1 bit
-            significand = (uint128(1) << 52) | uint128(fraction); // now 53 bits
-            exponent = exponent - 1023 + EXPONENT_BIAS;
-        }
-        else {
-            // Subnormal: no implicit 1
-            significand = uint128(fraction);
-            exponent = 1 - 1023 + EXPONENT_BIAS; // biased exponent for subnormals
-        }
-
-        // Shift to align 53-bit significand into 112-bit float128 fraction field
-        significand <<= (112 - 52); // result now has most significant bit at bit 111
-        // Remove the implicit leading 1 (it's not stored in binary128)
-        significand &= ((uint128(1) << 112) - uint128(1));
-
-        // Final encoding (note: we do not store the implicit 1 for float128 either)
-        bits = (uint128(sign) << 127) |
-            (uint128(exponent) << 112) |
-            (significand & FRACTION_MASK);// ((uint128(1) << 112) - 1)); // keep only low 112 bits
+        // Normal: (2^52 + f) * 2^(ed - 1075); subnormal and zero: f * 2^-1074. Exact.
+        const uint64_t m = ed == 0 ? f : (f | (uint64_t(1) << 52));
+        bits = from_scaled(negative, uint128(m), (ed == 0 ? 1 : ed) - 1075).bits;
     }
 
     /// @brief Constructs a float128 from a decimal string representation.
@@ -458,112 +661,48 @@ public:
             return;
         }
 
-        // Parse digits and decimal point
-        std::string digits;
-        int decimal_pos = -1; // position of decimal point in digits
-        bool found_digit = false;
-
+        // Digits with an optional decimal point, then an optional exponent; the rest is ignored
+        float128_detail::BigUInt D;
+        long ndigits = 0, after_point = 0;
+        bool found_digit = false, point = false;
         while (pos < s.size()) {
-            char ch = s[pos];
-            if (std::isdigit(ch)) {
-                digits += ch;
+            const char ch = s[pos];
+            if (std::isdigit(static_cast<unsigned char>(ch))) {
                 found_digit = true;
+                if (!D.is_zero() || ch != '0') {        // leading zeros are not counted
+                    D.mul_add(10, uint32_t(ch - '0'));
+                    ++ndigits;
+                }
+                if (point) ++after_point;
             }
             else if (ch == '.') {
-                if (decimal_pos != -1)
+                if (point)
                     throw std::invalid_argument("multiple decimal points");
-                decimal_pos = int(digits.size());
+                point = true;
             }
-            else {
+            else
                 break;
-            }
             ++pos;
         }
-
         if (!found_digit)
             throw std::invalid_argument("no digits in number");
 
-        // Parse optional exponent
-        int dec_exp = 0;
+        long dec_exp = 0;
         if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
             ++pos;
             bool exp_sign = false;
-            if (s[pos] == '-') {
-                exp_sign = true;
+            if (pos < s.size() && (s[pos] == '-' || s[pos] == '+')) {
+                exp_sign = s[pos] == '-';
                 ++pos;
             }
-            else if (s[pos] == '+') {
+            while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+                if (dec_exp < 100000000) dec_exp = dec_exp * 10 + (s[pos] - '0');   // beyond: +-inf or +-0 anyway
                 ++pos;
             }
-
-            int exp_value = 0;
-            while (pos < s.size() && std::isdigit(s[pos])) {
-                exp_value = exp_value * 10 + (s[pos++] - '0');
-                if (exp_value > 100000)
-                    throw std::overflow_error("exponent too large");
-            }
-            dec_exp = exp_sign ? -exp_value : exp_value;
+            if (exp_sign) dec_exp = -dec_exp;
         }
-
-        // Remove leading zeros
-        size_t first_nonzero = digits.find_first_not_of('0');
-        if (first_nonzero == std::string::npos) {
-            *this = float128(sign ? "-0.0" : "0.0"); // reuse special case
-            return;
-        }
-        digits = digits.substr(first_nonzero);
-        if (decimal_pos != -1) decimal_pos -= int(first_nonzero);
-
-        // Adjust exponent: move decimal point to end
-        if (decimal_pos != -1)
-            dec_exp -= int(digits.size()) - decimal_pos;
-
-        // Convert to uint128 integer
-        uint128 significand = uint128(0);
-        for (char ch : digits) {
-            significand = significand * uint128(10) + uint128(ch - '0');
-        }
-
-        // Estimate binary exponent
-        int bin_exp = int(dec_exp * 3.32193); // approx log2(10)
-        if (bin_exp < -16382 - 112) bin_exp = -16382 - 112;
-        if (bin_exp > 16383) bin_exp = 16383;
-
-        // Scale significand by 10^dec_exp
-        if (dec_exp > 0) {
-            for (int i = 0; i < dec_exp; ++i)
-                significand = significand * 10;
-        }
-        else if (dec_exp < 0) {
-            for (int i = 0; i < -dec_exp; ++i)
-                significand = significand / 10;
-        }
-
-        // Normalize: shift significand to top 113 bits
-        int shift = 0;
-        while ((significand >> 112) == uint128(0)) {
-            significand <<= 1;
-            --bin_exp;
-            ++shift;
-            if (bin_exp < -16382 - 112) {
-                *this = float128(sign ? "-0.0" : "0.0");
-                return;
-            }
-        }
-
-        // Round and mask
-        uint128 frac_mask = (uint128(1) << 112) - uint128(1);
-        uint128 fraction = significand & frac_mask;
-
-        uint16_t biased_exp = uint16_t(bin_exp + EXPONENT_BIAS);
-        if (biased_exp >= 0x7FFF) {
-            *this = float128::infinity(sign);
-            return;
-        }
-
-        bits = (uint128(sign) << 127) |
-            (uint128(biased_exp) << 112) |
-            fraction;
+        // value = D * 10^(dec_exp - after_point), correctly rounded
+        *this = from_decimal(sign, D, dec_exp - after_point, ndigits);
     }
 
     // Constructor from raw bits (for internal use)
@@ -642,17 +781,18 @@ public:
         return sign() ? int128(~int_part + uint128(1)) : int128(int_part);
     }
 
-    explicit operator char() const { return static_cast<char>(this->to_double()); }
-    explicit operator short() const { return static_cast<short>(this->to_double()); }
-    explicit operator int() const { return static_cast<int>(this->to_double()); }
-    explicit operator long() const { return static_cast<long>(this->to_double()); }
-    explicit operator long long() const { return static_cast<long long>(this->to_double()); }
+    // Truncation toward zero through int128 (exact); values outside the type are taken modulo 2^N
+    explicit operator char() const { return static_cast<char>(this->to_int128()); }
+    explicit operator short() const { return static_cast<short>(this->to_int128()); }
+    explicit operator int() const { return static_cast<int>(this->to_int128()); }
+    explicit operator long() const { return static_cast<long>(this->to_int128()); }
+    explicit operator long long() const { return static_cast<long long>(this->to_int128()); }
     explicit operator unsigned char() const { return static_cast<unsigned char>(this->to_uint128()); }
     explicit operator unsigned short() const { return static_cast<unsigned short>(this->to_uint128()); }
     explicit operator unsigned int() const { return static_cast<unsigned int>(this->to_uint128()); }
     explicit operator unsigned long() const { return static_cast<unsigned long>(this->to_uint128()); }
     explicit operator unsigned long long() const { return static_cast<unsigned long long>(this->to_uint128()); }
-    explicit operator float() const { return static_cast<float>(this->to_double()); }
+    explicit operator float() const { return this->to_float(); }
     explicit operator double() const { return static_cast<double>(this->to_double()); }
 	explicit operator uint128() const { return this->to_uint128(); }
     explicit operator int128() const { return this->to_int128(); }
@@ -665,15 +805,14 @@ public:
     ///
     /// Constructs a quiet NaN value according to the IEEE-754 binary128 format:
     /// - Exponent field: all 1s (0x7FFF)
-    /// - Fraction field: non-zero (typically with MSB 0 for quiet NaN)
+    /// - Fraction field: the most significant fraction bit set (quiet NaN)
     ///
     /// @return A float128 representing a quiet NaN.
     ///
-    /// @note By convention, the least significant bit of the fraction is set to 1.
-    ///       Sign bit is zero (positive NaN), but sign is ignored for NaN values.
+    /// @note Sign bit is zero (positive NaN), but sign is ignored for NaN values.
     /// @see is_nan()
     static float128 nan() {
-        return float128(false, 0x7FFF, uint128(1)); // quiet NaN
+        return float128(false, 0x7FFF, uint128(0x0000800000000000ull, 0)); // quiet NaN
     }
 
     /// @brief Returns a float128 representation of positive or negative infinity.
@@ -713,108 +852,57 @@ public:
         return float128(!sign(), exponent(), mantissa()); // Flip sign bit
     }
 
+    /// @brief Adds two float128 values using IEEE-754 binary128 semantics.
     ///
-    ///@brief Adds two float128 values using IEEE-754 binary128 semantics.
-	///  
-    /// This method performs normalized floating-point addition, including:
-    /// - Exponent alignment
-    /// - Sign-aware addition or subtraction of significands
-    /// - Normalization and rounding of the result
-    /// - Special case handling for zeros, infinities, and NaNs
+    /// The significands are aligned with 14 extra bits and a sticky bit, added or subtracted,
+    /// normalized and rounded to nearest (ties to even) by round_pack().
     ///
     /// @param rhs The right-hand side operand to add.
-    /// @return A new float128 representing the sum of *this and rhs.
+    /// @return The correctly rounded sum.
     ///
-    /// @note Handles edge cases:
-    /// - NaN + x = NaN
-    /// - Inf + Inf = Inf (same sign), Inf +-Inf = NaN
-    /// - 0 + x = x
-    /// - Subnormals and rounding are handled to limited precision (exact rounding mode TBD).
-    ///
+    /// @note Special cases:
+    /// - NaN + x = NaN, Inf + -Inf = NaN, Inf + x = Inf
+    /// - (+0) + (-0) = +0, (-0) + (-0) = -0, x + (-x) = +0
+    /// - Overflow gives +-Inf; results below the normal range are subnormal or zero.
     float128 operator+(const float128& rhs) const {
-        // Check for NaN
-        if (this->is_nan() || rhs.is_nan())
+        if (is_nan() || rhs.is_nan())
             return nan();
-
-        // Check for Inf
-        bool is_inf_a = this->is_inf();
-        bool is_inf_b = rhs.is_inf();
-
-        if (is_inf_a && is_inf_b) {
-            // Opposite signs: Inf +-Inf = NaN
-            if (((bits >> 127) & uint128(1)) != ((rhs.bits >> 127) & uint128(1)))
-                return nan();
-            return *this; // same sign inf
+        if (is_inf() || rhs.is_inf()) {
+            if (is_inf() && rhs.is_inf() && sign() != rhs.sign())
+                return nan();                           // Inf + -Inf
+            return is_inf() ? *this : rhs;
         }
-
-        if (is_inf_a) return *this;
-        if (is_inf_b) return rhs;
-
-        // Check for zero
-        if (this->is_zero()) return rhs;
+        if (is_zero() && rhs.is_zero())
+            return float128(sign() && rhs.sign(), 0, uint128(0));
+        if (is_zero()) return rhs;
         if (rhs.is_zero()) return *this;
 
-        // Extract sign, exponent, and fraction
-        bool sign_a = sign(); //  bool(unsigned int(bits >> 127) & 1);
-        bool sign_b = rhs.sign(); // bool(unsigned int(rhs.bits >> 127) & 1);
-
-        uint16_t exp_a = exponent(); // uint16_t((bits >> 112) & 0x7FFF);
-        uint16_t exp_b = rhs.exponent(); // uint16_t((rhs.bits >> 112) & 0x7FFF);
-
-        uint128 frac_a = bits & FRACTION_MASK;
-        uint128 frac_b = rhs.bits & FRACTION_MASK;
-
-        if (exp_a != 0) frac_a |= IMPLICIT_ONE;
-        if (exp_b != 0) frac_b |= IMPLICIT_ONE;
-
-        // Align exponents
-        int exp_diff = int(exp_a) - int(exp_b);
-        if (exp_diff > 0) {
-            frac_b >>= exp_diff;
-            exp_b = exp_a;
+        int32_t ea, eb;
+        uint128 ma, mb;
+        unpack(ea, ma);
+        rhs.unpack(eb, mb);
+        bool sa = sign(), sb = rhs.sign();
+        ma <<= 14;                                      // leading bit at 126: 14 extra bits and room for a carry
+        mb <<= 14;
+        if (ea < eb || (ea == eb && ma < mb)) {         // make |a| >= |b|
+            std::swap(ea, eb);
+            std::swap(ma, mb);
+            std::swap(sa, sb);
         }
-        else if (exp_diff < 0) {
-            frac_a >>= -exp_diff;
-            exp_a = exp_b;
-        }
+        mb = shift_right_jam(mb, ea - eb);
 
-        // Add or subtract based on sign
-        uint128 result_frac;
-        bool result_sign;
-
-        if (sign_a == sign_b) {
-            result_frac = frac_a + frac_b;
-            result_sign = sign_a;
-        }
+        uint128 m;
+        if (sa == sb)
+            m = ma + mb;
         else {
-            if (frac_a >= frac_b) {
-                result_frac = frac_a - frac_b;
-                result_sign = sign_a;
-            }
-            else {
-                result_frac = frac_b - frac_a;
-                result_sign = sign_b;
-            }
+            m = ma - mb;
+            if (m.is_zero())
+                return float128(false, 0, uint128(0)); // exact cancellation: +0
         }
-
-        // Handle result zero
-        if (result_frac == uint128(0))
-            return float128(result_sign,0,uint128(0));
-
-        // Normalize
-        uint16_t result_exp = exp_a;
-        if ((result_frac >> (112 + 1)) != uint128(0)) {
-            result_frac >>= 1;
-            ++result_exp;
-        }
-        while ((result_frac >> 112) == uint128(0)) {
-            result_frac <<= 1;
-            --result_exp;
-        }
-
-        // Remove implicit bit
-        result_frac &= FRACTION_MASK;
-        return float128(result_sign, result_exp, result_frac);
+        // value = m / 2^127 * 2^(ea + 1 - bias); normalize m to bit 127
+        const int sh = m.clz();
+        m <<= sh;
+        return round_pack(sa, ea + 1 - sh, m);
     }
 
     /// @brief Subtracts one float128 value from another using IEEE-754 binary128 semantics.
@@ -832,178 +920,184 @@ public:
 
     /// @brief Multiplies two float128 values using IEEE-754 binary128 semantics.
     ///
-    /// Performs normalized floating-point multiplication, including:
-    /// - Exponent addition
-    /// - Significand multiplication (full-precision)
-    /// - Normalization and rounding of the result
-    /// - Special case handling for zeros, infinities, and NaNs
+    /// The exact 226-bit product of the significands is rounded once (round to nearest, ties to even).
     ///
     /// @param rhs The right-hand side operand to multiply.
-    /// @return A new float128 representing (*this * rhs).
+    /// @return The correctly rounded product.
     ///
-    /// @note Handles all IEEE-754 edge cases:
-    /// - NaN * x = NaN
-    /// - 0 * Inf = NaN
-    /// - Inf * finite = +-Inf
-    /// - 0 * finite = +-0
-    /// - Normalizes denormals if needed
-    float128 float128::operator*(const float128& rhs) const {
-        // Handle NaNs
-        if (this->is_nan() || rhs.is_nan())
-            return float128::nan();
+    /// @note Special cases:
+    /// - NaN * x = NaN, 0 * Inf = NaN
+    /// - Inf * x = +-Inf, 0 * x = +-0 (sign = sign(a) xor sign(b))
+    /// - Overflow gives +-Inf; results below the normal range are subnormal or zero.
+    float128 operator*(const float128& rhs) const {
+        if (is_nan() || rhs.is_nan())
+            return nan();
+        const bool result_sign = sign() != rhs.sign();
+        if ((is_inf() && rhs.is_zero()) || (is_zero() && rhs.is_inf()))
+            return nan();
+        if (is_inf() || rhs.is_inf())
+            return infinity(result_sign);
+        if (is_zero() || rhs.is_zero())
+            return float128(result_sign, 0, uint128(0));
 
-        bool sign_a = sign(); // static_cast<unsigned int>(bits >> 127) & 1;
-        bool sign_b = rhs.sign(); // static_cast<unsigned int>(rhs.bits >> 127) & 1;
-        bool result_sign = sign_a ^ sign_b;
-
-        // Handle Inf * 0 = NaN
-        if ((this->is_inf() && rhs.is_zero()) || (this->is_zero() && rhs.is_inf()))
-            return float128::nan();
-
-        // Handle Inf * anything = Inf
-        if (this->is_inf() || rhs.is_inf())
-            return float128::infinity(result_sign);
-
-        // Handle 0 * anything = 0
-        if (this->is_zero() || rhs.is_zero())
-            return float128(result_sign, 0, uint128(0)); // signed 0
-
-        // Extract components
-        uint16_t exp_a = exponent();        // uint16_t((bits >> 112) & 0x7FFF);
-        uint16_t exp_b = rhs.exponent();    // uint16_t((rhs.bits >> 112) & 0x7FFF);
-
-        uint128 frac_a = bits & FRACTION_MASK;
-        uint128 frac_b = rhs.bits & FRACTION_MASK;
-        // --- POWER-OF-TWO FAST PATH ---
-        // A float128 is an exact power-of-two iff it's normalized (ea!=0)
-        // and its fraction bits are zero.
-        bool a_is_pow2 = (exp_a != 0) && (frac_a == uint128(0));
-        bool b_is_pow2 = (exp_b != 0) && (frac_b == uint128(0));
-        if (a_is_pow2 || b_is_pow2) {
-            // If both are powers-of-two, result is also a power-of-two
-            if (a_is_pow2 && b_is_pow2) 
-                // sum exponents, drop bias once
-                return float128(result_sign, exp_a + exp_b - EXPONENT_BIAS, uint128(0));
-            
-            // exactly one is pow2, the other is general
-            const float128& P = a_is_pow2 ? *this : rhs;
-            uint16_t       eP = a_is_pow2 ? exp_b : exp_a;
-            uint128      fP = a_is_pow2 ? frac_b : frac_a;
-            bool        sP = a_is_pow2 ? sign_b : sign_a;
-
-            // restore implicit bit if normalized
-            if (eP != 0) fP |= IMPLICIT_ONE;
-            else          eP = 1; // denormal treated as exp=1
-
-            // new exponent is P's exponent plus the power_of_two exponent minus bias
-            uint16_t re = uint16_t(eP + (a_is_pow2 ? (exp_a - EXPONENT_BIAS)
-                : (exp_b - EXPONENT_BIAS)));
-            // strip implicit bit back off for storage
-            uint128 rf = (re == 0 ? fP  // still subnormal
-                : (fP & FRACTION_MASK));
-
-            return float128(result_sign, re, rf);
-        }
-        // --- END FAST PATH ---
-
-        // Restore implicit 1 for normalized numbers
-        if (exp_a != 0) frac_a |= IMPLICIT_ONE; // (uint128(1) << 112);
-        else exp_a = 1; // denormal treated as exponent 1
-
-        if (exp_b != 0) frac_b |= IMPLICIT_ONE;// (uint128(1) << 112);
-        else exp_b = 1;
-
-        // Multiply significands: 113 bits*113 bits = up to 226 bits
-        // Split multiplication into high and low limbs using uint128
+        int32_t ea, eb;
+        uint128 ma, mb;
+        unpack(ea, ma);
+        rhs.unpack(eb, mb);
         uint128 hi, lo;
-        multiply_128x128(frac_a, frac_b, hi, lo);  // Auxillary function to the uint128 class
-
-        // Result is in (hi || lo), top 113 bits are most significant
-        uint128 combined = (hi << 15) | (lo >> 113);
-
-        // Normalize result
-        uint16_t result_exp = exp_a + exp_b - EXPONENT_BIAS+1;
-
-        // Check if we have a 114-bit result (bit 113 set)
-        if ((combined & (uint128(1) << 113)) != uint128(0))
-        {
-            // Need to shift right by 1 and increment exponent
-            combined >>= 1;
-            result_exp++;
-        }
-        // If bit 112 is not set, we need to shift left (denormal case)
-        else if ((combined & IMPLICIT_ONE) == uint128(0)) {
-            while ((combined & IMPLICIT_ONE) == uint128(0)) {
-                combined <<= 1;
-                result_exp--;
-            }
-        }
-
-        // Strip implicit 1
-        uint128 result_frac = combined & FRACTION_MASK; // ((uint128(1) << 112) - 1);
-
-        // Pack final bits
-        return float128(result_sign, result_exp, result_frac);
+        multiply_128x128(ma, mb, hi, lo);               // exact product in [2^224, 2^226)
+        // Shift the product so its leading bit is bit 255; the low 128 bits become the sticky bit
+        const int sh = hi.clz();                        // 30 or 31
+        hi = (hi << sh) | (lo >> (128 - sh));
+        lo <<= sh;
+        if (!lo.is_zero()) hi |= uint128(1);
+        return round_pack(result_sign, ea + eb - EXPONENT_BIAS + 31 - sh, hi);
     }
 
-    /// @brief Divides two float128 values using Newton-Raphson reciprocal approximation.
-     ///
-     /// Computes *this / rhs by calculating the reciprocal of rhs using Newton-Raphson iteration:
-     ///    x_{n+1} = x_n * (2 - v * x_n)
-     /// Then multiplies the result by *this.
-     ///
-     /// @param rhs The right-hand side (divisor).
-     /// @return A float128 representing the quotient (*this / rhs).
-     ///
-     /// @note Special IEEE-754 edge cases are handled:
-     /// - NaN / x = NaN
-     /// - x / NaN = NaN
-     /// - Inf / Inf = NaN
-     /// - 0 / 0 = NaN
-     /// - x / 0 = +-Inf
-     /// - Inf / x = +-Inf
-     /// - 0 / x = +-0
-     ///
-     /// @see to_double(), operator*(), is_nan(), is_inf(), is_zero()
-    float128 float128::operator/(const float128& rhs) const {
-        // Handle NaNs
-        if (this->is_nan() || rhs.is_nan()) return float128::nan();
+    /// @brief Divides two float128 values using IEEE-754 binary128 semantics.
+    ///
+    /// A restoring division of the significands gives 128 quotient bits; the remainder sets the
+    /// sticky bit. The quotient is rounded once (round to nearest, ties to even).
+    ///
+    /// @param rhs The right-hand side (divisor).
+    /// @return The correctly rounded quotient.
+    ///
+    /// @note Special cases:
+    /// - NaN / x = NaN, x / NaN = NaN, Inf / Inf = NaN, 0 / 0 = NaN
+    /// - x / 0 = +-Inf, Inf / x = +-Inf, 0 / x = +-0, x / Inf = +-0 (sign = sign(a) xor sign(b))
+    /// - Overflow gives +-Inf; results below the normal range are subnormal or zero.
+    float128 operator/(const float128& rhs) const {
+        if (is_nan() || rhs.is_nan())
+            return nan();
+        if ((is_zero() && rhs.is_zero()) || (is_inf() && rhs.is_inf()))
+            return nan();
+        const bool result_sign = sign() != rhs.sign();
+        if (rhs.is_zero() || is_inf())
+            return infinity(result_sign);
+        if (is_zero() || rhs.is_inf())
+            return float128(result_sign, 0, uint128(0));
 
-        // Handle 0 / 0, Inf / Inf
-        if ((this->is_zero() && rhs.is_zero()) || (this->is_inf() && rhs.is_inf())) return float128::nan();
+        int32_t ea, eb;
+        uint128 ma, mb;
+        unpack(ea, ma);
+        rhs.unpack(eb, mb);
+        int32_t e = ea - eb + EXPONENT_BIAS;
+        if (ma < mb) {                                  // make the quotient lie in [1, 2)
+            ma <<= 1;
+            --e;
+        }
+        uint128 q(0), r = ma;
+        for (int i = 0; i < 128; ++i) {                 // 128 quotient bits; the first one is 1
+            q <<= 1;
+            if (r >= mb) {
+                r -= mb;
+                q |= uint128(1);
+            }
+            r <<= 1;                                    // r < 2*mb < 2^115 fits
+        }
+        if (!r.is_zero()) q |= uint128(1);              // sticky bit
+        return round_pack(result_sign, e, q);
+    }
 
-        // Handle x / 0 -> Inf
-        if (rhs.is_zero()) return float128::infinity(sign() ^ rhs.sign());  // sign = a^b
+    /// @brief Square root, correctly rounded (round to nearest, ties to even).
+    /// @details The significand is scaled to a 234-bit radicand X and the integer square root is formed two
+    ///          bits at a time; the remainder sets the sticky bit.
+    ///          sqrt(+-0) = +-0, sqrt(+Inf) = +Inf, sqrt(NaN) and sqrt(x < 0) (including -Inf) are NaN.
+    friend float128 sqrt(const float128& x) {
+        if (x.is_nan()) return nan();
+        if (x.is_zero()) return x;                      // keeps the sign of zero
+        if (x.sign()) return nan();                     // negative, including -Inf
+        if (x.is_inf()) return x;
 
-        // Handle 0 / x -> 0
-        if (this->is_zero()) return float128(!sign(),0, uint128(0)); // signed zero
+        int32_t e;
+        uint128 m;
+        x.unpack(e, m);                                 // x = m * 2^(e - bias - 112)
+        int32_t E = e - EXPONENT_BIAS;
+        if (E & 1) {                                    // make the exponent even
+            m <<= 1;
+            --E;
+        }
+        // X = m * 2^120 (at most 234 bits), so sqrt(m * 2^-112) = sqrt(X) * 2^-116
+        const uint128 xhi = m >> 8, xlo = m << 120;
+        uint128 root(0), rem(0);
+        for (int i = 127; i >= 0; --i) {                // two bits of X per step, from the top
+            const uint128 two = i >= 64 ? (xhi >> (2 * (i - 64))) & uint128(3) : (xlo >> (2 * i)) & uint128(3);
+            rem = (rem << 2) | two;
+            const uint128 trial = (root << 2) | uint128(1);
+            root <<= 1;
+            if (rem >= trial) {
+                rem -= trial;
+                root |= uint128(1);
+            }
+        }
+        uint128 sig = root << 11;                       // root has its leading bit at 116
+        if (!rem.is_zero()) sig |= uint128(1);
+        return round_pack(false, E / 2 + EXPONENT_BIAS, sig);
+    }
 
-        // Handle Inf / x -> Inf
-        if (this->is_inf()) return float128::infinity(sign() ^ rhs.sign());
-
-        // Handle x / Inf -> 0
-        if (rhs.is_inf()) return float128(!sign(), 0, uint128(0)); // signed zero
-
-        // Normalize rhs to v in [1, 2)
-        int e = rhs.exponent() - float128::EXPONENT_BIAS;
-        float128 v = rhs;
-        v.exponent(float128::EXPONENT_BIAS);  // Set exponent to zero
-
-        // Approximate 1/v
-        float128 x = float128(1.0 / static_cast<double>(v));
-
-        // Newton-Raphson: x_{n+1} = x_n * (2 - v * x_n) 3 times to get 
-        // reuired accuracy for a 112 bit mantissa. 
-        const float128 two(2);
-        x = x * (two - v * x);
-        x = x * (two - v * x);
-        x = x * (two - v * x);
-
-        // Rescale reciprocal to 1/rhs
-        x.exponent(x.exponent() - e);
-
-        // Final result: this * (1 / rhs)
-        return (*this) * x;
+    /// @brief Fused multiply-add a*b + c with one rounding (round to nearest, ties to even).
+    /// @details The exact product (226 bits) and c are added in 256 bits with a sticky bit, then rounded once.
+    /// @note Special IEEE-754 cases: NaN in any operand gives NaN; Inf * 0 gives NaN; Inf*b + c with c an
+    ///       infinity of the other sign gives NaN; an exact zero result is +0 unless both a*b and c are -0.
+    friend float128 fma(const float128& a, const float128& b, const float128& c) {
+        if (a.is_nan() || b.is_nan() || c.is_nan()) return nan();
+        const bool sp = a.sign() != b.sign();
+        if (a.is_inf() || b.is_inf()) {
+            if (a.is_zero() || b.is_zero()) return nan();          // Inf * 0
+            if (c.is_inf() && c.sign() != sp) return nan();         // Inf - Inf
+            return infinity(sp);
+        }
+        if (c.is_inf()) return c;
+        if (a.is_zero() || b.is_zero()) {
+            if (c.is_zero()) return float128(sp && c.sign(), 0, uint128(0));
+            return c;
+        }
+        // Product: 256 bits with the leading bit at 255, value = P / 2^255 * 2^(ep - bias)
+        int32_t ea, eb;
+        uint128 ma, mb;
+        a.unpack(ea, ma);
+        b.unpack(eb, mb);
+        uint128 phi, plo;
+        multiply_128x128(ma, mb, phi, plo);
+        const int sh = phi.clz();
+        shift_left256(phi, plo, sh);
+        int32_t ep = ea + eb - EXPONENT_BIAS + 31 - sh;
+        if (c.is_zero()) {
+            if (!plo.is_zero()) phi |= uint128(1);
+            return round_pack(sp, ep, phi);
+        }
+        // c in the same form: value = C / 2^255 * 2^(ec - bias)
+        int32_t ec;
+        uint128 mc;
+        c.unpack(ec, mc);
+        uint128 chi = mc << 15, clo(0);
+        bool sc = c.sign();
+        // Let X be the larger magnitude, Y the smaller
+        const bool c_larger = ec > ep || (ec == ep && (chi > phi || (chi == phi && clo > plo)));
+        uint128 xhi = c_larger ? chi : phi, xlo = c_larger ? clo : plo;
+        uint128 yhi = c_larger ? phi : chi, ylo = c_larger ? plo : clo;
+        const int32_t ex = c_larger ? ec : ep, ey = c_larger ? ep : ec;
+        const bool sx = c_larger ? sc : sp, sy = c_larger ? sp : sc;
+        // One bit of headroom for a carry, then align Y
+        shift_right_jam256(xhi, xlo, 1);
+        shift_right_jam256(yhi, ylo, 1);
+        shift_right_jam256(yhi, ylo, int(std::min<int32_t>(ex - ey, 300)));
+        uint128 rhi, rlo;
+        if (sx == sy) {
+            rlo = xlo + ylo;
+            rhi = xhi + yhi + uint128(rlo < xlo ? 1u : 0u);
+        }
+        else {
+            rlo = xlo - ylo;
+            rhi = xhi - yhi - uint128(xlo < ylo ? 1u : 0u);
+            if (rhi.is_zero() && rlo.is_zero())
+                return float128(false, 0, uint128(0)); // exact cancellation: +0
+        }
+        // value = R / 2^255 * 2^(ex + 1 - bias); normalize R to bit 255 and fold the low half into a sticky bit
+        const int lz = rhi.is_zero() ? 128 + rlo.clz() : rhi.clz();
+        shift_left256(rhi, rlo, lz);
+        if (!rlo.is_zero()) rhi |= uint128(1);
+        return round_pack(sx, ex + 1 - lz, rhi);
     }
  
     // --------------------------------------------------------------------
@@ -1112,7 +1206,7 @@ public:
     /// @param rhs The right-hand side operand.
     /// @return true if *this is greater than rhs.
     bool operator>(const float128& rhs) const {
-        return !(*this <= rhs);
+        return rhs < *this;                             // false if either is NaN
     }
 
     /// @brief Greater-than or equal comparison (>=) for float128 values.
@@ -1120,7 +1214,7 @@ public:
     /// @param rhs The right-hand side operand.
     /// @return true if *this is greater than or equal to rhs.
     bool operator>=(const float128& rhs) const {
-        return !(*this < rhs);
+        return rhs < *this || *this == rhs;             // false if either is NaN
     }
 
     // Helpers
@@ -1249,9 +1343,9 @@ public:
         return expo != 0x7FFF;
     }
 
-    void float128::extract_components(bool& negative, int64_t& exponent, uint128& significand) const {
+    void extract_components(bool& negative, int64_t& exponent, uint128& significand) const {
         negative = sign(); // = bool(unsigned int(bits >> 127));
-        uint16_t exp_bits = uint16_t(unsigned int(bits >> 112) & 0x7FFF);
+        uint16_t exp_bits = uint16_t(static_cast<unsigned int>(bits >> 112) & 0x7FFF);
         significand = bits & ((uint128(1) << 112) - uint128(1));
 
         if (exp_bits == 0) {
@@ -1263,61 +1357,67 @@ public:
         }
     }
 
-    /// @brief Converts the float128 value to a full-precision decimal string.
+    /// @brief Converts the float128 value to a decimal string with the correctly rounded 34 significant digits.
     ///
-    /// This implementation uses float128 arithmetic only (no uint128 multiprecision),
-    /// producing a scientific decimal string such as "1.23456e+5".
-    /// Handles special cases like zero, inf, nan.
-    /// This version prints up to 34 significant digits (sufficient for round-tripping).
+    /// The digits come from the exact value (big-integer arithmetic), rounded to nearest with ties to even;
+    /// trailing zeros are removed. Format "[sign]digit[.digits]e[sign]exponent", for example "1.2e+1",
+    /// "-2.25e-10". Special values: "0", "-0", "inf", "-inf", "NaN".
     ///
-    /// @return A string in the format "[sign]digit[.digits]e[exp]"
-    std::string float128::toString() const {
-        // Handle special cases
+    /// @return The decimal string.
+    std::string toString() const {
         if (is_nan()) return "NaN";
-        if (is_inf()) return int(bits >> 127) ? "-inf" : "inf";
-        if (is_zero()) return int(bits >> 127) ? "-0" : "0";
+        if (is_inf()) return sign() ? "-inf" : "inf";
+        if (is_zero()) return sign() ? "-0" : "0";
 
-        // Work on positive value for digit extraction
-        float128 val = (*this);
-        bool negative = sign(); // = (bits >> 127) != 0;
-        if (negative)
-            val = -val;
-
-        // Normalize: scale to [1.0, 10.0)
-        int decimal_exp = 0;
-        float128 ten(10u);
-        while (val >= ten) {
-            val = val / ten;
-            ++decimal_exp;
+        constexpr size_t max_digits = 34;
+        int32_t e;
+        uint128 sig;
+        unpack(e, sig);
+        int32_t s = e - EXPONENT_BIAS - 112;            // |x| = sig * 2^s
+        const int tz = sig.ctz();
+        sig >>= tz;
+        s += tz;
+        float128_detail::BigUInt N(sig);
+        long decimal_shift = 0;
+        if (s >= 0)
+            N.shl(s);
+        else {
+            N.mul_pow5(-s);                             // sig * 2^s = sig * 5^-s * 10^s
+            decimal_shift = s;
         }
-        while (val < float128(1.0)) {
-            val = val * ten;
-            --decimal_exp;
-        }
+        std::string digits = N.to_decimal();
+        long decimal_exp = long(digits.size()) - 1 + decimal_shift;
 
-        // Extract digits
-        std::string digits;
-        constexpr int max_digits = 34;
-        for (int i = 0; i < max_digits; ++i) {
-            int d = static_cast<int>(val);  // integer part
-            digits += char('0' + d);
-            val = (val - float128(d)) * ten;
+        // Round to max_digits, to nearest with ties to even
+        if (digits.size() > max_digits) {
+            const char next = digits[max_digits];
+            const bool rest = digits.find_first_not_of('0', max_digits + 1) != std::string::npos;
+            digits.resize(max_digits);
+            if (next > '5' || (next == '5' && (rest || ((digits.back() - '0') & 1) != 0))) {
+                size_t i = max_digits;
+                while (i > 0 && digits[i - 1] == '9') digits[--i] = '0';
+                if (i > 0)
+                    ++digits[i - 1];
+                else {                                  // 999...9 -> 1000...0
+                    digits.insert(digits.begin(), '1');
+                    digits.pop_back();
+                    ++decimal_exp;
+                }
+            }
         }
-
-        // Remove trailing zeros from fractional digits
-        while (digits.size() > 1 && digits.back() == '0') {
+        while (digits.size() > 1 && digits.back() == '0')
             digits.pop_back();
+
+        std::string out;
+        if (sign()) out += '-';
+        out += digits[0];
+        if (digits.size() > 1) {
+            out += '.';
+            out.append(digits, 1, std::string::npos);
         }
-
-        // Format result
-        std::ostringstream oss;
-        if (negative) oss << '-';
-        oss << digits[0];
-        if (digits.size() > 1)
-            oss << '.' << digits.substr(1);
-        oss << 'e' << std::showpos << decimal_exp;
-
-        return oss.str();
+        out += decimal_exp >= 0 ? "e+" : "e-";
+        out += std::to_string(decimal_exp >= 0 ? decimal_exp : -decimal_exp);
+        return out;
     }
 
     /// @brief Stream insertion operator for float128 (output).
@@ -1331,6 +1431,58 @@ public:
     /// @return A reference to the output stream.
     friend std::ostream& operator<<(std::ostream& os, const float128& value) {
         return os << value.toString();
+    }
+
+    /// @brief Multiplies the float128 value by 2 raised to the given exponent, rounded to nearest.
+    /// @param x The input float128 number.
+    /// @param exp The exponent to apply (x * 2^exp).
+    /// @return x * 2^exp; +-inf on overflow, a subnormal or +-0 on underflow.
+    friend float128 ldexp(const float128& x, int exp) {
+        if (x.is_zero() || !x.is_finite())
+            return x;
+        int32_t e;
+        uint128 sig;
+        x.unpack(e, sig);
+        const int32_t k = std::max(-40000, std::min(40000, exp));   // beyond this the result is 0 or inf anyway
+        return round_pack(x.sign(), e + k, sig << 15);
+    }
+
+    /// @brief Decomposes the float128 number into a normalized fraction and binary exponent.
+    /// @param x The input float128 number.
+    /// @param exp Output parameter to receive the base-2 exponent.
+    /// @return A float128 y such that x = y * 2^(*exp) and 0.5 <= |y| < 1.0 (x itself and *exp = 0 if x is
+    ///         zero, inf or NaN). Subnormal x is normalized.
+    friend float128 frexp(const float128& x, int* exp) {
+        if (x.is_zero() || !x.is_finite()) {
+            *exp = 0;
+            return x;
+        }
+        int32_t e;
+        uint128 sig;
+        x.unpack(e, sig);
+        *exp = int(e) - EXPONENT_BIAS + 1;
+        return float128(x.sign(), EXPONENT_BIAS - 1, sig & FRACTION_MASK);
+    }
+
+    /// @brief Computes the floating-point remainder of x / y (fmod), exactly.
+    /// @param x The dividend (numerator).
+    /// @param y The divisor (denominator).
+    /// @return x - trunc(x / y) * y, computed exactly (the result is always representable), with the sign of x.
+    friend float128 fmod(const float128& x, const float128& y) {
+        if (x.is_nan() || y.is_nan() || y.is_zero() || x.is_inf()) return nan();
+        if (y.is_inf() || x.is_zero()) return x;
+        int32_t ex, ey;
+        uint128 mx, my;
+        x.unpack(ex, mx);
+        y.unpack(ey, my);
+        if (ex < ey || (ex == ey && mx < my)) return x;    // |x| < |y|
+        // |x| = mx * 2^(ex - ey) * 2^(ey - bias - 112): reduce mx * 2^(ex - ey) modulo my, one bit at a time
+        uint128 r = mx % my;
+        for (int32_t i = ey; i < ex; ++i) {
+            r <<= 1;
+            if (r >= my) r -= my;
+        }
+        return from_scaled(x.sign(), r, ey - EXPONENT_BIAS - 112);
     }
 
     // --------------------------------------------------------------------
@@ -1390,14 +1542,14 @@ static const float128 FLOAT128_PI = float128(
 static const float128 FLOAT128_LN2 = float128(
     false,
     -1+float128::EXPONENT_BIAS,
-    uint128(0x62E42FEFA39E, 0xF35793C7673007E5)
+    uint128(0x62E42FEFA39E, 0xF35793C7673007E6)
 );
 
 // ln(10) = 2.302585092994045684017991454684364207601101488628772976...
 static const float128 FLOAT128_LN10 = float128(
     false,                      // Positive number
     1+float128::EXPONENT_BIAS,             // Biased exponent 
-    uint128(0x26bb1bbb5551, 0x582dd4adac5705a4)
+    uint128(0x26bb1bbb5551, 0x582dd4adac5705a6)
 
 );
 
@@ -1436,38 +1588,7 @@ static const float128 PI_LO = float128(
     uint128(0xcd129024e088, 0xa67cc74020bbea63)
 );
 
-/// @brief Computes the square root of a float128 value.
-/// @param x The float128 input value.
-/// @return An approximate square root of x using Newton-Raphson refinement.
-inline float128 sqrt(const float128& x) {
-    // Handle special cases
-    if (x.is_nan()) return float128::nan();
-    if (x.is_zero()) return x;
-    if (x.is_inf()) return x;
-    if (x < float128(0)) return float128::nan(); // sqrt(negative) = NaN
-    if (x == float128(1)) return x;
-
-    // extract exponent
-    int expo = x.exponent() - float128::EXPONENT_BIAS;
-    int sqrt_expo = expo / 2;
-    float128 v = x;
-    // normalize exponent to either zero (v range [1..2) or 1 making v range [1..4)
-    v.exponent(expo - 2 * sqrt_expo + float128::EXPONENT_BIAS);
-    // Initial guess from double precision
-    double approx = std::sqrt(static_cast<double>(v));
-    float128 y(approx);
-
-    // Newton-Raphson: y = 0.5 * (y + v / y)
-    const float128 half = float128(0.5);
-    // Three iterations are enough for full float128 precision
-    y = half * (y + v / y);
-    y = half * (y + v / y);
-    y = half * (y + v / y);
-
-    // Restore the correct exponent
-    y.exponent(y.exponent() + sqrt_expo);
-    return y;
-}
+// sqrt(const float128&) is defined in the class (friend)
 
 /// @brief Returns the absolute value of the float128 number.
 /// @param x The input float128 value.
@@ -1504,10 +1625,11 @@ inline float128 round(const float128& x) {
     if (x.is_nan() || x.is_inf() || x.is_zero())
         return x;
 
-    if (x.sign())
-        return trunc(x - float128(0.5));
-    else
-        return trunc(x + float128(0.5));
+    // x - trunc(x) is exact. trunc(x + 0.5) is not: 0.5 - 2^-114 + 0.5 rounds to 1.
+    const float128 t = trunc(x);
+    if (abs(x - t) >= float128(0.5))
+        return x.sign() ? t - float128(1) : t + float128(1);
+    return t;
 }
 
 /// @brief Returns the smallest integer not less than x (rounds up).
@@ -1533,76 +1655,7 @@ inline float128 floor(const float128& x) {
 }
 
 
-/// @brief Multiplies the float128 value by 2 raised to the given exponent.
-/// @param x The input float128 number.
-/// @param exp The exponent to apply (x * 2^exp).
-/// @return The result of scaling x by 2^exp.
-inline float128 ldexp(const float128& x, int exp) {
-    if (x.is_zero() || x.is_nan() || x.is_inf())
-        return x;
-
-    int raw_exp = x.exponent(); // unbiased exponent + 16383
-    int new_exp = int64_t(raw_exp) + exp;
-
-    if (new_exp <= 0) {
-        // Underflow to subnormal or zero
-        int shift = 1 - new_exp;
-        uint128 frac = x.mantissa();
-        if (x.is_normal()) {
-            frac |= (uint128(1) << 112); // restore implicit 1
-        }
-        frac >>= shift;
-        uint128 bits = (x.sign() ? (uint128(1) << 127) : uint128(0)) | frac;
-        return float128(bits);
-    }
-
-    if (new_exp >= 0x7FFF) {
-        // Overflow to infinity
-        return float128::infinity(x.sign());
-    }
-
-    return float128(x.sign(), new_exp, x.mantissa());
-}
-
-/// @brief Decomposes the float128 number into a normalized fraction and binary exponent.
-/// @param x The input float128 number.
-/// @param exp Output parameter to receive the base-2 exponent.
-/// @return A float128 y such that x = y * 2^(*exp) and 0.5 <= |y| < 1.0 (or 0 if x is zero).
-inline float128 frexp(const float128& x, int* exp) {
-    if (x.is_zero()) {
-        *exp = 0;
-        return x;
-    }
-    if (x.is_nan() || x.is_inf()) {
-        *exp = 0;
-        return x;
-    }
-    // Get the biased exponent and store unbiased version
-    uint16_t biased = x.exponent();
-    *exp = int(biased) - float128::EXPONENT_BIAS+1;
-
-    // Return the same mantissa but with exponent set to bias - 1
-    return float128(x.sign(), float128::EXPONENT_BIAS - 1, x.mantissa());
-}
-
-/// @brief Computes the floating-point remainder of x / y (fmod).
-/// @param x Dividend (numerator).
-/// @brief Computes the remainder of x divided by y (IEEE-754 style modulus).
-/// @param x The dividend (numerator).
-/// @param y The divisor (denominator).
-/// @return The value x - trunc(x / y) * y
-inline float128 fmod(const float128& x, const float128& y) {
-    if (x.is_nan() || y.is_nan()) return float128::nan();
-    if (y.is_zero()) return float128::nan();      // fmod(x, 0) is NaN
-    if (x.is_inf()) return float128::nan();       // fmod(inf, y) is NaN
-    if (x.is_zero()) return x;                    // fmod(0, y) = 0
-
-    float128 abs_y = abs(y);
-    float128 q = trunc(x / abs_y);                // Get integer quotient
-    float128 r = x - q * abs_y;                   // x - trunc(x/y) * |y|
-
-    return r;
-}
+// ldexp, frexp and fmod are defined in the class (friends)
 
 /// @brief Breaks x into fractional and integer parts (like std::modf).
 ///
@@ -1612,7 +1665,7 @@ inline float128 fmod(const float128& x, const float128& y) {
 ///
 /// Special cases:
 ///  - x is NaN:     *iptr = x, returns NaN
-///  - x is +-Inf:    *iptr = x, returns NaN
+///  - x is +-Inf:    *iptr = x, returns +-0
 ///  - otherwise:    *iptr = trunc(x), returns x - trunc(x)
 ///
 /// @param x    The input float128 value to split.
@@ -1626,12 +1679,13 @@ inline float128 modf(const float128& x, float128* iptr) {
     }
     if (x.is_inf()) {
         *iptr = x;
-        return float128::nan();            // fractional part = NaN
+        return float128(x.sign(), 0, uint128(0));   // fractional part = +-0
     }
-    // finite case
+    // finite case: the fractional part has the sign of x, also when it is zero
     float128 i = trunc(x);
     *iptr = i;
-    return x - i;
+    const float128 f = x - i;
+    return f.is_zero() ? float128(x.sign(), 0, uint128(0)) : f;
 }
 
 /// @brief Returns the next representable float128 after x in the direction of y.
@@ -1641,147 +1695,18 @@ inline float128 modf(const float128& x, float128* iptr) {
 inline float128 nextafter(const float128& x, const float128& y) {
     if (x.is_nan() || y.is_nan())
         return float128::nan();
-
     if (x == y)
         return y;
-
-    if (x.is_zero()) {
-        // Return the smallest subnormal with the direction of y
+    if (x.is_zero())                                    // the smallest subnormal toward y
         return float128(y.sign(), 0, uint128(1));
-    }
-
-    bool dir_up = (x < y) ^ x.sign();
-
-    bool sign = x.sign();
-    uint16_t exp = x.exponent();
-    uint128 frac = x.mantissa();
-
-    if (x.is_normal()) {
-        frac |= float128::IMPLICIT_ONE;
-    }
-    else {
-        // subnormals act as if exponent = 1, implicit one is not added
-        exp = 1;
-    }
-
-    // Move in the right direction
-    if (dir_up) {
-        ++frac;
-        // Normalize up
-        if (frac == (uint128(1) << 113)) {
-            // overflow mantissa -> shift right and bump exponent
-            frac >>= 1;
-            ++exp;
-        }
-    }
-    else {
-        --frac;
-        // Normalize down
-        if (frac == uint128(0)) {
-            // underflow to zero
-            return float128(sign, 0, uint128(0));
-        }
-        if ((frac & float128::IMPLICIT_ONE) == uint128(0)) {
-            // Denormal: exponent must be 0
-            while ((frac & (uint128(1) << 112)) == uint128(0)) {
-                frac <<= 1;
-                --exp;
-            }
-        }
-    }
-
-    // Handle subnormal output
-    if (exp <= 0) {
-        return float128(sign, 0, frac >> (1 - exp));  // shift right into subnormal range
-    }
-
-    // Reconstruct normalized float128: remove implicit 1
-    return float128(sign, exp, frac & float128::FRACTION_MASK);
+    // The magnitudes are ordered like their encodings: one step is +-1 on exponent and fraction together
+    // (normal <-> subnormal, MAX -> inf and back included)
+    uint128 mag = (uint128(uint64_t(x.exponent())) << 112) | x.mantissa();
+    if ((x < y) != x.sign()) ++mag; else --mag;
+    return float128(x.sign(), static_cast<unsigned int>(mag >> 112), mag & float128::FRACTION_MASK);
 }
 
-/// @brief Computes the fused multiply-add of three float128 values.
-/// 
-/// Performs the operation a*b + c with only one final rounding,
-/// maximizing precision by effectively executing the multiplication and addition
-/// as a single combined operation (IEEE-754 fma semantics).
-///
-/// @param a The multiplicand.
-/// @param b The multiplier.
-/// @param c The addend.
-/// @return The correctly rounded result of a*b + c as a float128.
-///
-/// @note Special IEEE-754 edge cases are observed:
-/// - If any operand is NaN, returns NaN.
-/// - If one operand is infinite and the other multiplicand is zero, returns NaN.
-/// - If a*b overflows to infinity then adding c preserves the infinite result (unless c is NaN).
-/// - Signed zeros and infinities follow the usual IEEE-754 sign-propagation rules.
-///
-/// @see std::fma(), operator*(), operator+()
-inline float128 fma(const float128& a, const float128& b, const float128& c) {
-    if (a.is_nan() || b.is_nan() || c.is_nan()) return float128::nan();
-    if (a.is_zero() || b.is_zero()) return c;
-
-    // Step 1: Extract significands and exponents
-    uint128 mant_a = a.mantissa(); if (a.is_normal()) mant_a |= float128::IMPLICIT_ONE;
-    uint128 mant_b = b.mantissa(); if (b.is_normal()) mant_b |= float128::IMPLICIT_ONE;
-
-    int exp_ab = a.exponent() + b.exponent() - float128::EXPONENT_BIAS;
-    bool sign_ab = a.sign() ^ b.sign();
-
-    // Step 2: Full-precision multiply mantissas: 113 x 113 = 226 bits
-    uint128 hi, lo;
-    multiply_128x128(mant_a, mant_b, hi, lo); // gives 226 bits as hi:lo
-
-    // Step 3: Normalize result to make it like float128 value with extended precision
-    int leading = hi.clz();
-    int shift = leading - (128 - 113); // shift to align top bit at position 112
-    uint128 result_mant = (hi << shift) | (lo >> (128 - shift));
-    exp_ab -= shift;
-
-    // Step 4: Convert c to same scale as result_mant
-    // Get c's aligned 226-bit representation
-    int exp_c = c.exponent();
-    uint128 mant_c = c.mantissa(); if (c.is_normal()) mant_c |= float128::IMPLICIT_ONE;
-    uint128 hi_c = mant_c << 113; // shift to same position as result_mant
-    int exp_diff = exp_ab - exp_c;
-
-    // Align the smaller operand
-    if (exp_diff > 0) {
-        hi_c >>= exp_diff;
-    }
-    else if (exp_diff < 0) {
-        result_mant >>= -exp_diff;
-        exp_ab = exp_c;
-    }
-
-    // Step 5: Perform addition or subtraction depending on signs
-    uint128 sum;
-    bool result_sign;
-    if (sign_ab == c.sign()) {
-        sum = result_mant + hi_c;
-        result_sign = sign_ab;
-    }
-    else {
-        if (result_mant >= hi_c) {
-            sum = result_mant - hi_c;
-            result_sign = sign_ab;
-        }
-        else {
-            sum = hi_c - result_mant;
-            result_sign = c.sign();
-        }
-    }
-
-    // Step 6: Normalize and round
-    if (sum == uint128(0))
-        return float128(result_sign, 0, uint128(0));
-    int shift2 = sum.clz() - (128 - 113);
-    sum <<= shift2;
-    exp_ab -= shift2;
-
-    uint128 final_frac = sum & float128::FRACTION_MASK;
-    return float128(result_sign, exp_ab, final_frac);
-}
+// fma(const float128&, const float128&, const float128&) is defined in the class (friend)
 
 /// @brief Reduces x mod 2pi using Payne-Hanek algorithm.
 /// @param x The input float128 angle.
@@ -1841,666 +1766,700 @@ inline float128 rem_pio2(const float128& x, int* k) {
 }
 */
 
-/// @brief Compute the exponential function exp(x) using Taylor series and range reduction.
-///
+// ============================================================================================
+// Double-float128 arithmetic for the elementary functions
+// ============================================================================================
+// A value hi + lo with |lo| <= ulp(hi)/2 carries about 226 bits. The error-free transformations
+// below are exact because +, -, * and fma of float128 are correctly rounded:
+//   two_sum(a, b):  a + b = s + e exactly          two_prod(a, b):  a * b = p + e exactly (e = fma(a, b, -p))
+// The functions evaluate in this format and round once at the end, so the result is within
+// 0.5 ulp plus a few 2^-100 ulp of the exact value (in practice correctly rounded).
+namespace float128_detail {
+    constexpr int B = float128::EXPONENT_BIAS;
+
+    struct dd {
+        float128 hi, lo;
+        dd(const float128& h, const float128& l) : hi(h), lo(l) {}
+        explicit dd(const float128& h) : hi(h), lo() {}
+    };
+
+    /// @brief 2^k as a float128 (normal range)
+    inline float128 pow2(int k) { return float128(false, static_cast<unsigned int>(k + B), uint128(0)); }
+
+    /// @brief a + b = s + e exactly, for |a| >= |b| or a == 0
+    inline dd fast_two_sum(const float128& a, const float128& b) {
+        const float128 s = a + b;
+        return dd(s, b - (s - a));
+    }
+    /// @brief a + b = s + e exactly
+    inline dd two_sum(const float128& a, const float128& b) {
+        const float128 s = a + b, bb = s - a;
+        return dd(s, (a - (s - bb)) + (b - bb));
+    }
+    /// @brief a * b = p + e exactly (no underflow)
+    inline dd two_prod(const float128& a, const float128& b) {
+        const float128 p = a * b;
+        return dd(p, fma(a, b, -p));
+    }
+    inline dd operator-(const dd& a) { return dd(-a.hi, -a.lo); }
+    inline dd operator+(const dd& a, const dd& b) {
+        dd s = two_sum(a.hi, b.hi);
+        const dd t = two_sum(a.lo, b.lo);
+        s = fast_two_sum(s.hi, s.lo + t.hi);
+        return fast_two_sum(s.hi, s.lo + t.lo);
+    }
+    inline dd operator-(const dd& a, const dd& b) { return a + (-b); }
+    inline dd operator*(const dd& a, const dd& b) {
+        const dd p = two_prod(a.hi, b.hi);
+        return fast_two_sum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi));
+    }
+    inline dd operator*(const dd& a, const float128& b) {
+        const dd p = two_prod(a.hi, b);
+        return fast_two_sum(p.hi, p.lo + a.lo * b);
+    }
+    inline dd operator/(const dd& a, const dd& b) {
+        const float128 q1 = a.hi / b.hi;
+        dd r = a - b * q1;
+        const float128 q2 = r.hi / b.hi;
+        r = r - b * q2;
+        const float128 q3 = r.hi / b.hi;
+        return fast_two_sum(q1, q2) + dd(q3);
+    }
+    inline dd dd_ldexp(const dd& a, int k) { return dd(ldexp(a.hi, k), ldexp(a.lo, k)); }
+    /// @brief Square root of a > 0
+    inline dd dd_sqrt(const dd& a) {
+        const float128 s = sqrt(a.hi);
+        const dd r = a - two_prod(s, s);
+        return fast_two_sum(s, r.hi / (s + s));
+    }
+
+    // ln 2, 1/ln 2 and 1/ln 10 to 226 bits
+    inline const dd& ln2_dd() {
+        static const dd c(float128(false, -1 + B, uint128(0x62E42FEFA39Eull, 0xF35793C7673007E6ull)), float128(true, -117 + B, uint128(0x2A17E1979B31ull, 0xACE93A4EBE5D148Full)));
+        return c;
+    }
+    inline const dd& inv_ln2_dd() {
+        static const dd c(float128(false, 0 + B, uint128(0x71547652B82Full, 0xE1777D0FFDA0D23Aull)), float128(false, -114 + B, uint128(0xF4475ABBD546ull, 0xEB4AD2C45928B367ull)));
+        return c;
+    }
+    inline const dd& inv_ln10_dd() {
+        static const dd c(float128(false, -2 + B, uint128(0xBCB7B1526E50ull, 0xE32A6AB7555F5A68ull)), float128(true, -116 + B, uint128(0x1E6E08E5CFEDull, 0xD1B2EFEE2E0695D8ull)));
+        return c;
+    }
+    // pi and pi/2 to 226 bits
+    inline const dd& pi_dd() {
+        static const dd c(float128(false, 1 + B, uint128(0x921FB54442D1ull, 0x8469898CC51701B8ull)), float128(false, -114 + B, uint128(0xCD129024E088ull, 0xA67CC74020BBEA64ull)));
+        return c;
+    }
+    inline const dd& pio2_dd() {
+        static const dd c(float128(false, 0 + B, uint128(0x921FB54442D1ull, 0x8469898CC51701B8ull)), float128(false, -115 + B, uint128(0xCD129024E088ull, 0xA67CC74020BBEA64ull)));
+        return c;
+    }
+    /// @brief 1/n! for n = 0..52 to 226 bits
+    inline const dd* inv_factorial() {
+        static const dd c[53] = {
+            dd(float128(false, 0 + B, uint128(0)), float128()),
+            dd(float128(false, 0 + B, uint128(0)), float128()),
+            dd(float128(false, -1 + B, uint128(0)), float128()),
+            dd(float128(false, -3 + B, uint128(0x555555555555ull, 0x5555555555555555ull)), float128(false, -117 + B, uint128(0x555555555555ull, 0x5555555555555555ull))),
+            dd(float128(false, -5 + B, uint128(0x555555555555ull, 0x5555555555555555ull)), float128(false, -119 + B, uint128(0x555555555555ull, 0x5555555555555555ull))),
+            dd(float128(false, -7 + B, uint128(0x111111111111ull, 0x1111111111111111ull)), float128(false, -123 + B, uint128(0x111111111111ull, 0x1111111111111111ull))),
+            dd(float128(false, -10 + B, uint128(0x6C16C16C16C1ull, 0x6C16C16C16C16C17ull)), float128(true, -125 + B, uint128(0xF49F49F49F49ull, 0xF49F49F49F49F49Full))),
+            dd(float128(false, -13 + B, uint128(0xA01A01A01A01ull, 0xA01A01A01A01A01Aull)), float128(false, -133 + B, uint128(0xA01A01A01A01ull, 0xA01A01A01A01A01Aull))),
+            dd(float128(false, -16 + B, uint128(0xA01A01A01A01ull, 0xA01A01A01A01A01Aull)), float128(false, -136 + B, uint128(0xA01A01A01A01ull, 0xA01A01A01A01A01Aull))),
+            dd(float128(false, -19 + B, uint128(0x71DE3A556C73ull, 0x38FAAC1C88E50017ull)), float128(false, -135 + B, uint128(0xDE3A556C7338ull, 0xFAAC1C88E500171Eull))),
+            dd(float128(false, -22 + B, uint128(0x27E4FB7789F5ull, 0xC72EF016D3EA6679ull)), float128(true, -138 + B, uint128(0xB49E220FA3D2ull, 0x6AA982C5AF3320B5ull))),
+            dd(float128(false, -26 + B, uint128(0xAE64567F544Eull, 0x38FE747E4B837DC7ull)), float128(false, -142 + B, uint128(0xE202B72F11B6ull, 0xAAAC590F0129FEF9ull))),
+            dd(float128(false, -29 + B, uint128(0x1EED8EFF8D89ull, 0x7B544DA987ACFE85ull)), float128(true, -143 + B, uint128(0x04FF8C22D261ull, 0x8E389BD2D523AAD7ull))),
+            dd(float128(false, -33 + B, uint128(0x6124613A86D0ull, 0x97CA38331D23AF68ull)), float128(false, -147 + B, uint128(0x34ECDD5EFD11ull, 0xC71CCA1034C068D1ull))),
+            dd(float128(false, -37 + B, uint128(0x93974A8C07C9ull, 0xD20BADF145DFA3E5ull)), float128(true, -153 + B, uint128(0x5732E772568Aull, 0x28A0F69157FE20D9ull))),
+            dd(float128(false, -41 + B, uint128(0xAE7F3E733B81ull, 0xF11D8656B0EE8CB0ull)), float128(true, -157 + B, uint128(0x6E142A138F82ull, 0x4D787E78E664674Eull))),
+            dd(float128(false, -45 + B, uint128(0xAE7F3E733B81ull, 0xF11D8656B0EE8CB0ull)), float128(true, -161 + B, uint128(0x6E142A138F82ull, 0x4D787E78E664674Eull))),
+            dd(float128(false, -49 + B, uint128(0x952C77030AD4ull, 0xA6B2605197771B00ull)), float128(true, -165 + B, uint128(0x588B72E53BC5ull, 0xEE8F86176F6D8E67ull))),
+            dd(float128(false, -53 + B, uint128(0x6827863B97D9ull, 0x77BB004886A2C2ABull)), float128(true, -167 + B, uint128(0xA1E61988462Bull, 0xFC1FE4E8C36DADDEull))),
+            dd(float128(false, -57 + B, uint128(0x2F49B4681415ull, 0x724CA1EC3B7B9675ull)), float128(true, -171 + B, uint128(0x2A0522F97E75ull, 0xE1CA042253BAAD5Dull))),
+            dd(float128(false, -62 + B, uint128(0xE542BA402022ull, 0x507A9CAD2BF8F0BBull)), float128(true, -176 + B, uint128(0x100837F59723ull, 0x02DCD36A1F911561ull))),
+            dd(float128(false, -66 + B, uint128(0x71B8EF6DCF57ull, 0x18BEF146FCEE6E45ull)), float128(false, -181 + B, uint128(0x0C243D03ABFBull, 0x695A2B8F0CD9C70Bull))),
+            dd(float128(false, -70 + B, uint128(0x0CE396DB7F85ull, 0x29450C90B7F338ECull)), float128(false, -184 + B, uint128(0xD5DEA1D2CA2Cull, 0xE07DE14B4A7DBCBEull))),
+            dd(float128(false, -75 + B, uint128(0x761B41316381ull, 0x9D97B8704DD7F628ull)), float128(true, -189 + B, uint128(0x9ECA403EE6B6ull, 0x6E9EC68C1DECE324ull))),
+            dd(float128(false, -80 + B, uint128(0xF2CF01972F57ull, 0x7CCA4B4067CA9D8Aull)), float128(false, -195 + B, uint128(0x0339FF58436Eull, 0xD90343DFB032F7A0ull))),
+            dd(float128(false, -84 + B, uint128(0x3F3CCDD165FAull, 0x8D4E44A419776F11ull)), float128(true, -198 + B, uint128(0x1DB00035ACFBull, 0x3FAD090019894A5Cull))),
+            dd(float128(false, -89 + B, uint128(0x88E85FC6A4E5ull, 0x9A38F2050BA6B015ull)), float128(true, -203 + B, uint128(0xAE6276697270ull, 0x4E5ED0001F6DE55Eull))),
+            dd(float128(false, -94 + B, uint128(0xD1AB1C2DCCEAull, 0x320A9A18F15D4277ull)), float128(false, -209 + B, uint128(0xA503A4F316A9ull, 0xF0E65ED04D34650Full))),
+            dd(float128(false, -98 + B, uint128(0x0A18A2635085ull, 0xD373C5C51C354A8Dull)), float128(false, -212 + B, uint128(0x0A9353B32B0Bull, 0xFBAF88CDCCEA6604ull))),
+            dd(float128(false, -103 + B, uint128(0x259F98B4358Aull, 0xD7ABE30E7766F129ull)), float128(false, -219 + B, uint128(0xD666F5D9049Eull, 0xD27987F64AA97BA8ull))),
+            dd(float128(false, -108 + B, uint128(0x3932C5047D60ull, 0xE60CADED4C2989C5ull)), float128(false, -222 + B, uint128(0xD2C61F6D124Cull, 0x7C64ACCA360B0FE9ull))),
+            dd(float128(false, -113 + B, uint128(0x434D2E783F5Bull, 0xC42E1EE46FA6BFC4ull)), float128(true, -227 + B, uint128(0xBB1274349245ull, 0xB12476ED33917BF7ull))),
+            dd(float128(false, -118 + B, uint128(0x434D2E783F5Bull, 0xC42E1EE46FA6BFC4ull)), float128(true, -232 + B, uint128(0xBB1274349245ull, 0xB12476ED33917BF7ull))),
+            dd(float128(false, -123 + B, uint128(0x3981254DD0D5ull, 0x1B5382CDFFA97422ull)), float128(false, -237 + B, uint128(0xF54370492495ull, 0xA1CD20123A99B656ull))),
+            dd(float128(false, -128 + B, uint128(0x2710231C0FD7ull, 0xA13F8A2B4AF9D6B7ull)), float128(false, -245 + B, uint128(0x910AD4F98BEEull, 0x2BAE1EA75EDFB73Eull))),
+            dd(float128(false, -133 + B, uint128(0x0DC59C716D91ull, 0xF2833C7F5A7E0624ull)), float128(true, -247 + B, uint128(0x31409733F002ull, 0x09A2F52EB3542593ull))),
+            dd(float128(false, -139 + B, uint128(0xDF983290C2CAull, 0x92B06B8D12A7275Cull)), float128(true, -255 + B, uint128(0x5E3D16C6AAB9ull, 0x281508688972D24Bull))),
+            dd(float128(false, -144 + B, uint128(0x9EC8D1C94E85ull, 0xAF4C78B15C3D89D3ull)), float128(true, -261 + B, uint128(0x8069AADB1977ull, 0x9F46F9C993CD876Dull))),
+            dd(float128(false, -149 + B, uint128(0x5D4ACB9C0C3Aull, 0xAE913D370A4EC4E8ull)), float128(true, -263 + B, uint128(0xD79F555A6E78ull, 0x619BAE810215A277ull))),
+            dd(float128(false, -154 + B, uint128(0x1E99449A4BACull, 0xDE0104476AEB4C3Bull)), float128(true, -268 + B, uint128(0x3433F743A2D8ull, 0xEDA08F2EC6A22968ull))),
+            dd(float128(false, -160 + B, uint128(0xCA8ED42A12AEull, 0x3001A07244ABAD2Bull)), float128(true, -274 + B, uint128(0x20532539048Eull, 0x4900E517A436A8A7ull))),
+            dd(float128(false, -165 + B, uint128(0x65E61C39D024ull, 0x0C7E25CFD1B1B2DDull)), float128(true, -279 + B, uint128(0x5DE97AB5DE17ull, 0xA31FEAFFB85C9C9Bull))),
+            dd(float128(false, -170 + B, uint128(0x10AF527530DEull, 0x836C4D9225DCB90Aull)), float128(true, -284 + B, uint128(0x6C1F9A722F4Eull, 0xF630B30BFA2E2E2Dull))),
+            dd(float128(false, -176 + B, uint128(0x95DB45257E51ull, 0x22DCBAE56DEF3720ull)), float128(false, -291 + B, uint128(0xB830CF0B5B5Cull, 0x64A49DA0CFD5C9E5ull))),
+            dd(float128(false, -181 + B, uint128(0x272B1B03FEC6ull, 0xA4FD9F327E7F6DE9ull)), float128(true, -297 + B, uint128(0xDCD047354C90ull, 0xE1F94944A3262028ull))),
+            dd(float128(false, -187 + B, uint128(0xA3CB87222064ull, 0x78E02C5E91C64CACull)), float128(true, -303 + B, uint128(0x3A0BC5FC28A0ull, 0x8B5729A031FD558Eull))),
+            dd(float128(false, -192 + B, uint128(0x240804F65951ull, 0x062CA46E4F25C608ull)), float128(false, -306 + B, uint128(0x2D8EA5EA683Dull, 0x1F6B46AC7CDF1283ull))),
+            dd(float128(false, -198 + B, uint128(0x8DA8E0A127EBull, 0x9B78B454D8B628E5ull)), float128(false, -313 + B, uint128(0x55F16CB4DA85ull, 0xC7F322840D444834ull))),
+            dd(float128(false, -203 + B, uint128(0x091B406B6FF2ull, 0x67A5CD8DE5CEC5EEull)), float128(false, -319 + B, uint128(0xC7EC90F1235Dull, 0x0A99835ABC5B0AF0ull))),
+            dd(float128(false, -209 + B, uint128(0x5A42F0DFEB08ull, 0x5D94A3FD410E1232ull)), float128(true, -324 + B, uint128(0xC6948738B9E2ull, 0x95CFFDCF316680B2ull))),
+            dd(float128(false, -215 + B, uint128(0xBB36F6E12CD7ull, 0x8205F0A053453602ull)), float128(false, -329 + B, uint128(0x1A8238D1748Dull, 0xB4999B008439473Cull))),
+            dd(float128(false, -220 + B, uint128(0x161872BF7B82ull, 0x33772D91C5D112D4ull)), float128(false, -334 + B, uint128(0x0192F679623Aull, 0xCBABAC8CDF834FD6ull))),
+            dd(float128(false, -226 + B, uint128(0x56457989358Cull, 0x8E1C86DACC15037Bull)), float128(false, -340 + B, uint128(0x8BC891D078E5ull, 0xE6FAACFC26C8FFCCull)))
+        };
+        return c;
+    }
+
+    /// @brief e^r - 1 for |r| <= 1, with relative error about 2^-220.
+    /// @details r/1024, Taylor series of degree 20, then 10 times expm1(2s) = expm1(s) * (expm1(s) + 2).
+    inline dd expm1_dd(const dd& r) {
+        if (abs(r.hi) < pow2(-120))                     // r + r^2/2; the next term is below 2^-240 relative
+            return r + dd_ldexp(r * r, -1);
+        const dd s = dd_ldexp(r, -10);
+        const dd* c = inv_factorial();
+        dd p = c[20];
+        for (int n = 19; n >= 1; --n)
+            p = p * s + c[n];
+        p = p * s;
+        const dd two(float128(2));
+        for (int i = 0; i < 10; ++i)
+            p = p * (p + two);
+        return p;
+    }
+
+    /// @brief e^x = v * 2^k with v in about [0.7, 1.42] (x finite, |x| below about 12000).
+    inline dd exp_reduce(const dd& x, int& k) {
+        k = static_cast<int>(std::nearbyint(static_cast<double>(x.hi) * 1.4426950408889634));
+        const dd r = x - ln2_dd() * float128(k);
+        return expm1_dd(r) + dd(float128(1));
+    }
+
+    /// @brief e^a - 1 for 0 <= a <= 100
+    inline dd expm1_pos(const float128& a) {
+        if (a <= float128(1)) return expm1_dd(dd(a));
+        int k;
+        const dd v = exp_reduce(dd(a), k);
+        return dd_ldexp(v, k) - dd(float128(1));
+    }
+
+    /// @brief v * 2^k rounded once to float128 (v > 0 about 1; subnormal results and overflow included).
+    inline float128 round_scaled(const dd& v, int k) {
+        int e;
+        frexp(v.hi, &e);                                // v.hi = m * 2^e, m in [0.5, 1)
+        if (e - 1 + k >= 1 - B)                         // normal result (or overflow): scaling the rounded hi is exact
+            return ldexp(v.hi, k);
+        // Subnormal result: a = v.hi * 2^k rounded to the subnormal grid; R = v - a * 2^-k is the rest (exact
+        // up to v.lo), and half the grid spacing is 2^(-16495 - k) in units of v
+        float128 a = ldexp(v.hi, k);
+        const float128 R = (v.hi - ldexp(a, -k)) + v.lo;
+        const float128 half = ldexp(float128(1), -16495 - k);
+        const float128 ar = abs(R);
+        if (ar > half || (ar == half && a.mantissa().is_odd()))
+            a = nextafter(a, R.sign() ? float128::infinity(true) : float128::infinity());
+        return a;
+    }
+
+    /// @brief log(1 + t) for |t| <= 0.42, with relative error about 2^-215.
+    /// @details Two Newton steps on e^y = 1 + t from the double log1p: w = (1 + t) e^-y - 1, y += w - w^2/2.
+    inline dd log1p_small(const dd& t) {
+        if (t.hi.is_zero()) return t;
+        dd y(float128(std::log1p(static_cast<double>(t.hi))));
+        for (int i = 0; i < 2; ++i) {
+            const dd em = expm1_dd(-y);
+            const dd w = t + em + t * em;
+            y = y + w - dd_ldexp(w * w, -1);
+        }
+        return y;
+    }
+
+    /// @brief log(w) for w > 0 finite: w = m * 2^e with m in [sqrt(1/2), sqrt(2)), log(w) = e ln 2 + log1p(m - 1).
+    /// @param e Receives the exponent, t the value m - 1, so callers can build log2 and log10.
+    inline dd log_parts(const dd& w, int& e, dd& t) {
+        frexp(w.hi, &e);
+        dd m = dd_ldexp(w, -e);                         // [0.5, 1)
+        if (m.hi < float128(0.70710678118654752)) {
+            m = dd_ldexp(m, 1);
+            --e;
+        }
+        t = m - dd(float128(1));                        // m.hi - 1 is exact
+        return log1p_small(t);
+    }
+    inline dd log_dd(const dd& w) {
+        int e;
+        dd t(float128(0));
+        const dd l = log_parts(w, e, t);
+        return ln2_dd() * float128(e) + l;
+    }
+    /// @brief log(1 + u) for u > -1
+    inline dd log1p_dd(const dd& u) {
+        if (abs(u.hi) < float128(0.25)) return log1p_small(u);
+        return log_dd(u + dd(float128(1)));
+    }
+
+    /// @brief 2/pi with 17152 bits after the binary point, most significant word first (bit j has weight 2^-j)
+    inline const uint32_t* two_over_pi_bits() {
+        static const uint32_t t[536] = {
+            0xA2F9836Eu, 0x4E441529u, 0xFC2757D1u, 0xF534DDC0u, 0xDB629599u, 0x3C439041u, 0xFE5163ABu, 0xDEBBC561u,
+            0xB7246E3Au, 0x424DD2E0u, 0x06492EEAu, 0x09D1921Cu, 0xFE1DEB1Cu, 0xB129A73Eu, 0xE88235F5u, 0x2EBB4484u,
+            0xE99C7026u, 0xB45F7E41u, 0x3991D639u, 0x835339F4u, 0x9C845F8Bu, 0xBDF9283Bu, 0x1FF897FFu, 0xDE05980Fu,
+            0xEF2F118Bu, 0x5A0A6D1Fu, 0x6D367ECFu, 0x27CB09B7u, 0x4F463F66u, 0x9E5FEA2Du, 0x7527BAC7u, 0xEBE5F17Bu,
+            0x3D0739F7u, 0x8A5292EAu, 0x6BFB5FB1u, 0x1F8D5D08u, 0x56033046u, 0xFC7B6BABu, 0xF0CFBC20u, 0x9AF4361Du,
+            0xA9E39161u, 0x5EE61B08u, 0x6599855Fu, 0x14A06840u, 0x8DFFD880u, 0x4D732731u, 0x06061556u, 0xCA73A8C9u,
+            0x60E27BC0u, 0x8C6B47C4u, 0x19C367CDu, 0xDCE8092Au, 0x8359C476u, 0x8B961CA6u, 0xDDAF44D1u, 0x5719053Eu,
+            0xA5FF0705u, 0x3F7E33E8u, 0x32C2DE4Fu, 0x98327DBBu, 0xC33D26EFu, 0x6B1E5EF8u, 0x9F3A1F35u, 0xCAF27F1Du,
+            0x87F12190u, 0x7C7C246Au, 0xFA6ED577u, 0x2D30433Bu, 0x15C614B5u, 0x9D19C3C2u, 0xC4AD414Du, 0x2C5D000Cu,
+            0x467D862Du, 0x71E39AC6u, 0x9B006233u, 0x7CD2B497u, 0xA7B4D555u, 0x37F63ED7u, 0x1810A3FCu, 0x764D2A9Du,
+            0x64ABD770u, 0xF87C6357u, 0xB07AE715u, 0x175649C0u, 0xD9D63B38u, 0x84A7CB23u, 0x24778AD6u, 0x23545AB9u,
+            0x1F001B0Au, 0xF1DFCE19u, 0xFF319F6Au, 0x1E666157u, 0x9947FBACu, 0xD87F7EB7u, 0x652289E8u, 0x3260BFE6u,
+            0xCDC4EF09u, 0x366CD43Fu, 0x5DD7DE16u, 0xDE3B5892u, 0x9BDE2822u, 0xD2E88628u, 0x4D58E232u, 0xCAC616E3u,
+            0x08CB7DE0u, 0x50C017A7u, 0x1DF35BE0u, 0x1834132Eu, 0x62128301u, 0x48835B8Eu, 0xF57FB0ADu, 0xF2E91E43u,
+            0x4A48D367u, 0x10D8DDAAu, 0x425FAECEu, 0x616AA428u, 0x0AB499D3u, 0xF2A6067Fu, 0x775C83C2u, 0xA3883C61u,
+            0x78738A5Au, 0x8CAFBDD7u, 0x6F63A62Du, 0xCBBFF4EFu, 0x818D67C1u, 0x2645CA55u, 0x36D9CAD2u, 0xA8288D61u,
+            0xC277C912u, 0x1426049Bu, 0x4612C459u, 0xC444C5C8u, 0x91B24DF3u, 0x1700AD43u, 0xD4E54929u, 0x10D5FDFCu,
+            0xBE00CC94u, 0x1EEECE70u, 0xF53E1380u, 0xF1ECC3E7u, 0xB328F8C7u, 0x9405933Eu, 0x71C1B309u, 0x2EF3450Bu,
+            0x9C12887Bu, 0x20AB9FB5u, 0x2EC29247u, 0x2F327B6Du, 0x550C90A7u, 0x721FE76Bu, 0x96CB314Au, 0x1679E279u,
+            0x4189DFF4u, 0x9794E884u, 0xE6E29731u, 0x996BED88u, 0x365F5F0Eu, 0xFDBBB49Au, 0x486CA467u, 0x42727132u,
+            0x5D8DB815u, 0x9F09E5BCu, 0x25318D39u, 0x74F71C05u, 0x30010C0Du, 0x68084B58u, 0xEE2C90AAu, 0x4702E774u,
+            0x24D6BDA6u, 0x7DF77248u, 0x6EEF169Fu, 0xA6948EF6u, 0x91B45153u, 0xD1F20ACFu, 0x3398207Eu, 0x4BF56863u,
+            0xB25F3EDDu, 0x035D407Fu, 0x89852952u, 0x55C06437u, 0x10D86D32u, 0x4832754Cu, 0x5BD4714Eu, 0x6E5445C1u,
+            0x090B69F5u, 0x2AD56614u, 0x9D072750u, 0x045DDB3Bu, 0xB4C576EAu, 0x17F9877Du, 0x6B49BA27u, 0x1D296996u,
+            0xACCCC654u, 0x14AD6AE2u, 0x9089D988u, 0x50722CBEu, 0xA4049407u, 0x777030F3u, 0x27FC00A8u, 0x71EA49C2u,
+            0x663DE064u, 0x83DD9797u, 0x3FA3FD94u, 0x438C860Du, 0xDE41319Du, 0x39928C70u, 0xDDE7B717u, 0x3BDF082Bu,
+            0x3715A080u, 0x5C93805Au, 0x921110D8u, 0xE80FAF80u, 0x6C4BFFDBu, 0x0F903876u, 0x185915A5u, 0x62BBCB61u,
+            0xB989C7BDu, 0x401004F2u, 0xD2277549u, 0xF6B6EBBBu, 0x22DBAA14u, 0x0A2F2689u, 0x76836433u, 0x3B091A94u,
+            0x0EAA3A51u, 0xC2A31DAEu, 0xEDAF1226u, 0x5C4DC26Du, 0x9C7A2D97u, 0x56C0833Fu, 0x03F6F009u, 0x8C402B99u,
+            0x316D07B4u, 0x3915200Cu, 0x5BC3D8C4u, 0x92F54BADu, 0xC6A5CA4Eu, 0xCD37A736u, 0xA9E69492u, 0xAB6842DDu,
+            0xDE6319EFu, 0x8C76528Bu, 0x6837DBFCu, 0xABA1AE31u, 0x15DFA1AEu, 0x00DAFB0Cu, 0x664D64B7u, 0x05ED3065u,
+            0x29BF5657u, 0x3AFF47B9u, 0xF96AF3BEu, 0x75DF9328u, 0x3080ABF6u, 0x8C6615CBu, 0x040622FAu, 0x1DE4D9A4u,
+            0xB33D8F1Bu, 0x5709CD36u, 0xE9424EA4u, 0xBE13B523u, 0x331AAAF0u, 0xA8654FA5u, 0xC1D20F3Fu, 0x0BCD785Bu,
+            0x76F92304u, 0x8B7B7217u, 0x8953A6C6u, 0xE26E6F00u, 0xEBEF584Au, 0x9BB7DAC4u, 0xBA66AACFu, 0xCF761D02u,
+            0xD12DF1B1u, 0xC1998C77u, 0xADC3DA48u, 0x86A05DF7u, 0xF480C62Fu, 0xF0AC9AECu, 0xDDBC5C3Fu, 0x6DDED01Fu,
+            0xC790B6DBu, 0x2A3A25A3u, 0x9AAF0093u, 0x53AD0457u, 0xB6B42D29u, 0x7E804BA7u, 0x07DA0EAAu, 0x76A1597Bu,
+            0x2A12162Du, 0xB7DCFDE5u, 0xFAFEDB89u, 0xFDBE896Cu, 0x76E4FCA9u, 0x0670803Eu, 0x156E85FFu, 0x87FD073Eu,
+            0x28336761u, 0x86182AEAu, 0xBD4DAFE7u, 0xB36E6D8Fu, 0x3967955Bu, 0xBF3148D7u, 0x8416DF30u, 0x432DC735u,
+            0x6125CE70u, 0xC9B8CB30u, 0xFD6CBFA2u, 0x00A4E46Cu, 0x05A0DD5Au, 0x476F21D2u, 0x1262845Cu, 0xB9496170u,
+            0xE0566B01u, 0x52993755u, 0x50B7D51Eu, 0xC4F1335Fu, 0x6E13E430u, 0x5DA92E85u, 0xC3B21D36u, 0x32A1A4B7u,
+            0x08D4B1EAu, 0x21F716E4u, 0x698F77FFu, 0x2780030Cu, 0x2D408DA0u, 0xCD4F99A5u, 0x20D3A2B3u, 0x0A5D2F42u,
+            0xF9B4CBDAu, 0x11D0BE7Du, 0xC1DB9BBDu, 0x17AB81A2u, 0xCA5C6A08u, 0x17552E55u, 0x0027F014u, 0x7F8607E1u,
+            0x640B148Du, 0x4196DEBEu, 0x872AFDDAu, 0xB6256B34u, 0x897BFEF3u, 0x059EBFB9u, 0x4F6A68A8u, 0x2A4A5AC4u,
+            0x4FBCF82Du, 0x985AD795u, 0xC7F48D4Du, 0x0DA63A20u, 0x5F57A4B1u, 0x3F149538u, 0x800120CCu, 0x86DD71B6u,
+            0xDEC9F560u, 0xBF11654Du, 0x6B0701ACu, 0xB08CD0C0u, 0xB2485551u, 0x0EFB1EC3u, 0x72953B06u, 0xA33540C0u,
+            0x7BDC06CCu, 0x45E0FA29u, 0x4EC8CAD6u, 0x41F3E8DEu, 0x647CD864u, 0x9B31BED9u, 0xC397A4D4u, 0x5877C5E3u,
+            0x6913DAF0u, 0x3C3ABA46u, 0x18465F75u, 0x55F5BDD2u, 0xC6926E5Du, 0x2EACED44u, 0x0E423E1Cu, 0x87C461E9u,
+            0xFD29F3D6u, 0xE7CA7C22u, 0x35916FC5u, 0xE0088DD7u, 0xFFE26A6Eu, 0xC6FDB0C1u, 0x0893745Du, 0x7CB2AD6Bu,
+            0x9D6ECD7Bu, 0x723E6A11u, 0xC6A9CFF7u, 0xDF7329BAu, 0xC9B55100u, 0xB70DB2E2u, 0x24BA7460u, 0x7DE58AD8u,
+            0x742C150Du, 0x0C188194u, 0x667E1629u, 0x01767A9Fu, 0xBEFDFDEFu, 0x4556367Eu, 0xD913D9ECu, 0xB9BA8BFCu,
+            0x97C427A8u, 0x31C36EF1u, 0x36C59456u, 0xA8D8B5A8u, 0xB40ECCCFu, 0x2D891234u, 0x576F8956u, 0x2CE3CE99u,
+            0xB920D6AAu, 0x5E6B9C2Au, 0x3ECC5F11u, 0x4A0BFDFBu, 0xF4E16D3Bu, 0x8E2C86E2u, 0x84D4E9A9u, 0xB4FCD1EEu,
+            0xEFC9352Eu, 0x61392F44u, 0x2138C8D9u, 0x1B0AFC81u, 0x6A4AFBD8u, 0x1C2F84B4u, 0x538C994Eu, 0xCC2254DCu,
+            0x552AD6C6u, 0xC096190Bu, 0xB8701A64u, 0x9569605Au, 0x26EE523Fu, 0x0F117F11u, 0xB5F4F5CBu, 0xFC2DBC34u,
+            0xEEBC34CCu, 0x5DE8605Eu, 0xDD9B8E67u, 0xEF3392B8u, 0x17C99B58u, 0x61BC57E1u, 0xC6835110u, 0x3ED84871u,
+            0xDDDD1C2Du, 0xA118AF46u, 0x2C21D7F3u, 0x59987AD9u, 0xC0549EFAu, 0x864FFC06u, 0x56AE79E5u, 0x36228922u,
+            0xAD38DC93u, 0x67AAE855u, 0x3826829Bu, 0xE7CAA40Du, 0x51B13399u, 0x0ED7A948u, 0x0569F0B2u, 0x65A7887Fu,
+            0x974C8836u, 0xD1F9B392u, 0x214A827Bu, 0x21CF98DCu, 0x9F405547u, 0xDC3A74E1u, 0x42EB67DFu, 0x9DFE5FD4u,
+            0x5EA4677Bu, 0x7AACBAA2u, 0xF6552388u, 0x2B55BA41u, 0x086E5986u, 0x2A218347u, 0x39E6E389u, 0xD49EE540u,
+            0xFB49E956u, 0xFFCA0F1Cu, 0x8A59C52Bu, 0xFA94C5C1u, 0xD3CFC50Fu, 0xAE5ADB86u, 0xC5476243u, 0x853B8621u,
+            0x94792C87u, 0x61107B4Cu, 0x2A1A2C80u, 0x12BF4390u, 0x2688893Cu, 0x78E4C4A8u, 0x7BDBE5C2u, 0x3AC4EAF4u,
+            0x268A67F7u, 0xBF920D2Bu, 0xA365B193u, 0x3D0B7CBDu, 0xDC51A463u, 0xDD27DDE1u, 0x6919949Au, 0x9529A828u,
+            0xCE68B4EDu, 0x09209F44u, 0xCA984E63u, 0x8270237Cu, 0x7E32B90Fu, 0x8EF5A7E7u, 0x561408F1u, 0x212A9DB5u,
+            0x4D7E6F51u, 0x19A5ABF9u, 0xB5D6DF82u, 0x61DD9602u, 0x36169F3Au, 0xC4A1A283u, 0x6DED727Au, 0x8D39A9B8u,
+            0x825C326Bu, 0x5B2746EDu, 0x34007700u, 0xD255F4FCu, 0x4D590180u, 0x71E0E13Fu, 0x89B295F3u, 0x64A8F1AEu,
+            0xA74B38FCu, 0x4CEAB2BBu, 0x47270BABu, 0xC3A734BAu, 0x6052DD34u, 0xF8563AEBu, 0x7E8A31BBu, 0x365895B7u,
+            0x47F7A994u, 0xC3AAD392u, 0x251E7F3Eu, 0xD8974EBBu, 0xA94FD8AEu, 0x01E661B4u, 0x393D8EA5u, 0x23AA3306u,
+        };
+        return t;
+    }
+
+    /// @brief Bits j0..j1 (weights 2^-j0 .. 2^-j1) of 2/pi as an integer, bit j1 at position 0.
+    inline BigUInt two_over_pi_window(int j0, int j1) {
+        const uint32_t* t = two_over_pi_bits();
+        const int a = (j0 - 1) / 32, b = (j1 - 1) / 32;  // the words holding bits j0 and j1
+        BigUInt w;
+        w.w.resize(size_t(b - a + 1));
+        for (int i = a; i <= b; ++i) w.w[size_t(b - i)] = t[i];
+        w.shr(32 * b + 32 - j1);                        // w held bits 32a+1 .. 32b+32
+        w.keep_low(j1 - j0 + 1);
+        return w;
+    }
+
+    /// @brief Payne-Hanek reduction: |x| = k pi/2 + r with |r| <= pi/4, for finite |x| >= pi/4 (|x| = ax).
+    /// @details ax * 2/pi is formed exactly from the bits of 2/pi that matter: bits above weight 2^-(s-1) give
+    ///          multiples of 4 (ax = m 2^s with m an integer) and bits below 2^-(s+745) are below 2^-630. The
+    ///          fraction keeps 745 bits, so r has more than 400 correct bits even when ax is very close to a
+    ///          multiple of pi/2. @param k Receives k mod 4. @return r in double-float128.
+    inline dd reduce_pio2(const float128& ax, int& k) {
+        constexpr int F = 745;
+        const uint128 m = ax.mantissa() | float128::IMPLICIT_ONE;
+        const int s = ax.exponent() - B - 112;          // ax = m * 2^s
+        const int j1 = s + F, j0 = std::max(1, s - 1);
+        const BigUInt P = two_over_pi_window(j0, j1).mul128(m);   // ax * 2/pi = P * 2^-F (mod 4)
+        k = int(P.get32(F) & 3u);
+        BigUInt f = P;
+        f.keep_low(F);
+        bool negative = false;
+        if ((P.get32(F - 1) & 1u) != 0) {               // fraction >= 1/2: use fraction - 1 and k + 1
+            BigUInt top;
+            top.w.assign(size_t(F / 32 + 1), 0u);
+            top.w[F / 32] = 1u << (F % 32);             // 2^F
+            top.sub(f);
+            f = top;
+            negative = true;
+            k = (k + 1) & 3;
+        }
+        // |fraction| = f * 2^-F as double-float128, from four 64-bit pieces below its top bit
+        int L = f.bit_length();
+        int scale = -F;
+        if (L < 256) { f.shl(256 - L); scale -= 256 - L; L = 256; }
+        const uint128 a = f.bits128(L - 128), b = f.bits128(L - 256);
+        const dd v = dd(ldexp(float128(a.high()), L - 64 + scale)) + dd(ldexp(float128(a.low()), L - 128 + scale))
+            + dd(ldexp(float128(b.high()), L - 192 + scale)) + dd(ldexp(float128(b.low()), L - 256 + scale));
+        const dd r = v * pio2_dd();
+        return negative ? -r : r;
+    }
+
+    /// @brief sin(r) and cos(r) for |r| <= 0.8 (Taylor series to r^52, relative error about 2^-220). Either pointer may be null.
+    inline void sincos_dd(const dd& r, dd* sn, dd* cs) {
+        const dd r2 = r * r;
+        const dd* f = inv_factorial();
+        if (sn != nullptr) {
+            dd p = f[51];
+            for (int n = 49; n >= 1; n -= 2) p = f[n] - r2 * p;
+            *sn = r * p;
+        }
+        if (cs != nullptr) {
+            dd p = f[52];
+            for (int n = 50; n >= 0; n -= 2) p = f[n] - r2 * p;
+            *cs = p;
+        }
+    }
+
+    /// @brief atan(t) for 0 <= t <= 1: one Newton correction of the double atan,
+    ///        y = y0 + atan(d) with d = (t cos y0 - sin y0)/(cos y0 + t sin y0) (|d| < 2^-50, atan(d) = d - d^3/3).
+    inline dd atan_core(const dd& t) {
+        const dd third = dd_ldexp(inv_factorial()[3], 1);
+        if (t.hi < pow2(-60)) return t - t * t * t * third;
+        const dd y0(float128(std::atan(static_cast<double>(t.hi))));
+        dd sn(float128(0)), cs(float128(0));
+        sincos_dd(y0, &sn, &cs);
+        const dd d = (t * cs - sn) / (cs + t * sn);
+        return y0 + d - d * d * d * third;
+    }
+    /// @brief atan(t) for t >= 0 (pi/2 - atan(1/t) above 1)
+    inline dd atan_dd(const dd& t) {
+        if (t.hi > float128(1)) return pio2_dd() - atan_core(dd(float128(1)) / t);
+        return atan_core(t);
+    }
+} // namespace float128_detail
+
+/// @brief Computes the exponential function e^x.
+/// @details e^x = 2^k * e^r with r = x - k ln 2 (ln 2 to 226 bits), e^r from the Taylor series of e^(r/1024)
+///          squared 10 times, all in double-float128; one rounding at the end (subnormal results included).
 /// @param x The float128 input value.
-/// @return The exponential e^x as a float128.
+/// @return e^x; +inf above about 11356.5, +0 below about -11433.5.
 inline float128 exp(const float128& x) {
-    using std::abs;
-
-    if (x.is_nan()) return float128::nan();
-    if (x.is_inf()) return x.sign() ? float128(0) : float128::infinity();
-    if (x.is_zero()) return float128(1);
-
-    bool negative = x < float128(0);
-    float128 z = negative ? -x : x;
-    int expo = z.exponent() - float128::EXPONENT_BIAS;
-
-    // Range reduction: find n such that z/n is small enough for fast convergence
-    int n = 1;
-    if (expo > -1)
-        n = expo + 2;
-    z.exponent(expo - n+float128::EXPONENT_BIAS);
-
-    float128 y = z; // / float128(n);
-    float128 term = float128(1);
-    float128 sum = float128(1);
-    int k = 1;
-
-    while (true) {
-        term *= y;
-        term /= float128(k++);
-        float128 next = sum + term;
-        if (next == sum) 
-            break;
-        sum = next;
-    }
-
-    // Raise to power n: exp(x) = (exp(x/n))^n
-    //  for (int i = 1; i <= n; ++i)
-    //      sum *= sum;
-    // Brent enhancement avoid loss of significant digits when x is small.
-    if (n > 0)
-    {
-        const float128 c1(1), c2(2);
-        sum -= c1;
-        for (int i =1; i <= n; ++i)
-            sum *= (c2 + sum);
-        sum += c1;
-    }
-
-    return negative ? float128(1) / sum : sum;
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x.is_inf()) return x.sign() ? float128(0) : x;
+    if (x > float128(11357)) return float128::infinity();
+    if (x < float128(-11434)) return float128(0);
+    if (abs(x) < pow2(-120)) return float128(1) + x;   // e^x = 1 + x + x^2/2: the last term cannot change the rounding
+    int k;
+    const dd v = exp_reduce(dd(x), k);
+    return round_scaled(v, k);
 }
 
-/// @brief Computes the natural logarithm of a float128 value using Newton-Raphson method.
-/// Simplified and improved with the new binary storage
-/// Use a taylor series until their is no more change in the result
-/// Equivalent with the same standard C function call
-/// ln(x) == 2( z + z^3/3 + z^5/5 ...
-/// z = (x-1)/(x+1)
-/// we remove the exponent before Taylor series and restore after using the identity:
-/// Ln(x^y) = Ln(x) + Ln(2^y) = Ln(x) + y * ln(2) 
-//
+/// @brief Computes the natural logarithm.
+/// @details x = m * 2^e with m in [sqrt(1/2), sqrt(2)); log(x) = e ln 2 + log1p(m - 1), where log1p comes from
+///          two Newton steps on the exponential in double-float128. Accurate near 1 as well.
+/// @return log(x); -inf for +-0, NaN for x < 0, +inf for +inf.
 inline float128 log(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128::nan();            // log(0) is undefined
-	if (x.is_inf()) return float128::infinity(false);   // log(+Inf) = +Inf
-	if (x < float128(0)) return float128::nan();        // log(negative) = NaN
-
-    float128 z = x;
-    int expo = z.exponent()-float128::EXPONENT_BIAS;	// Get original exponent
-    z.exponent(0+float128::EXPONENT_BIAS);			    // Set exponent to zero getting a z number beween [1..2)
-	
-    // Do argument reduction until argument z is below 1.1
-    int no_reduction = 0;
-    for (float128 limit(1.1); z>limit; ++no_reduction)
-        z = sqrt(z);
-    
-    // number now at [1...1.1). Setup the iteration
-    z = (z - float128(1)) / (z + float128(1));
-    float128 zsq = z*z;
-    float128 logx = z;
-    // Iterate using taylor series ln(x) == 2(z + z^3/3 + z^5/5 ... )
-    for (unsigned int i = 3;; i += 2)
-    {
-        z *= zsq;
-        float128 terms = z / float128(i);
-        if (logx + terms == logx)
-            break;      // break when no change in the value
-        logx += terms;
-    }
-
-    // Adjust result from the reduction by multiply it with 2^(k+1)
-    logx *= float128(pow(2.0, (double)(no_reduction + 1)));
-    if (expo != 0)  // Adjust for original exponent
-    {   // Ln(x^y) = Ln(x) + Ln(2^y) = Ln(x) + y * ln(2) 
-        logx += float128(expo) * FLOAT128_LN2;
-    }
-
-	return logx;
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x.is_zero()) return float128::infinity(true);
+    if (x.sign()) return float128::nan();
+    if (x.is_inf()) return x;
+    if (x == float128(1)) return float128(0);
+    return log_dd(dd(x)).hi;
 }
 
-// @brief Computes the base-10 logarithm of a float128 value.
+/// @brief Computes the base-10 logarithm: log(x) * (1/ln 10) in double-float128 (log10(10^k) = k exactly).
 inline float128 log10(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128::nan(); // log10(0) is undefined
-	if (x.is_inf()) return float128::infinity(false); // log10(+Inf) = +Inf
-	if (x < float128(0)) return float128::nan(); // log10(negative) = NaN
-	// Use change of base formula: log10(x) = log(x) / log(10)
-	return log(x) / FLOAT128_LN10;
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x.is_zero()) return float128::infinity(true);
+    if (x.sign()) return float128::nan();
+    if (x.is_inf()) return x;
+    if (x == float128(1)) return float128(0);
+    return (log_dd(dd(x)) * inv_ln10_dd()).hi;
 }
 
-/// @brief Computes the base-2 logarithm of a float128 value.
+/// @brief Computes the base-2 logarithm: e + log1p(m - 1) / ln 2 (log2(2^k) = k exactly).
 inline float128 log2(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128::nan(); // log2(0) is undefined
-	if (x.is_inf()) return float128::infinity(false); // log2(+Inf) = +Inf
-	if (x < float128(0)) return float128::nan(); // log2(negative) = NaN
-	// Use change of base formula: log2(x) = log(x) / log(2)
-	return log(x) / FLOAT128_LN2;
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x.is_zero()) return float128::infinity(true);
+    if (x.sign()) return float128::nan();
+    if (x.is_inf()) return x;
+    int e;
+    dd t(float128(0));
+    const dd l = log_parts(dd(x), e, t);
+    return (dd(float128(e)) + l * inv_ln2_dd()).hi;
 }
 
-/// @brief Computes x^y for float128 values.
-/// Implements pow(x, y) = exp(y * log(x)), with special handling for edge cases.
-inline float128 pow(const float128& base, const float128& exponent) {
-    // Handle NaN cases
-    if (base.is_nan() || exponent.is_nan()) return float128::nan();
-
-    // Handle 0^0 (conventionally 1)
-    if (base.is_zero() && exponent.is_zero()) return float128(1);
-
-    // 0^y, y > 0 = 0
-    if (base.is_zero() && exponent > float128(0)) return float128(0);
-
-    // 0^y, y < 0 = +inf
-    if (base.is_zero() && exponent < float128(0)) return float128::infinity(false);
-
-    // 1^y = 1
-    if (base == float128(1)) return float128(1);
-
-    // x^0 = 1
-    if (exponent.is_zero()) return float128(1);
-
-    // x^1 = x
-    if (exponent == float128(1)) return base;
-
-    // -1^+-inf = 1
-    if (base == float128(-1) && exponent.is_inf())
-        return float128(1);
-
-    if (exponent.is_inf()) {
-        if (abs(base) > float128(1)) {
-            return exponent.sign() ? float128(0) : float128::infinity();
-        }
-        else if (abs(base) < float128(1)) {
-            return exponent.sign() ? float128::infinity() : float128(0);
-        }
-        else {
-            return float128(1); // |base| == 1
-        }
+/// @brief Computes x^y (C99 Annex F special cases).
+/// @details |x|^y = e^(y log|x|) with log and exp in double-float128, so integer powers that fit are exact and
+///          the result is within 0.5 ulp plus a few 2^-100 ulp. Negative x needs an integer y (sign from odd y).
+inline float128 pow(const float128& x, const float128& y) {
+    using namespace float128_detail;
+    const float128 one(1), zero(0), inf = float128::infinity();
+    if (y.is_zero()) return one;                        // also pow(NaN, 0)
+    if (x == one) return one;                           // also pow(1, NaN)
+    if (x.is_nan() || y.is_nan()) return float128::nan();
+    const bool y_int = y.is_inf() || trunc(y) == y;
+    const bool y_odd = y_int && !y.is_inf() && abs(y) < pow2(113) && !fmod(y, float128(2)).is_zero();
+    if (y.is_inf()) {
+        const float128 ax = abs(x);
+        if (ax == one) return one;                      // pow(-1, +-inf)
+        return (ax < one) != y.sign() ? zero : inf;
     }
-
-    // Handle negative base
-    if (base < float128(0)) {
-        // Check if exponent is integer
-        float128 trunc_exp = trunc(exponent);
-        if (trunc_exp != exponent)
-            return float128::nan();  // log(negative) undefined for non-integer exponent
-
-        // Define helper lambda for checking odd integers
-        // Lambda to check for odd integer
-        auto is_odd_integer = [](const float128& x) {
-            int128 ix = int128(trunc(x));
-            return bool(ix % int128(2) != int128(0));
-            };
-
-        // Use pow(abs(base), y) and negate if y is odd integer
-        float128 abs_base = -base;
-        float128 result = exp(exponent * log(abs_base));
-        return is_odd_integer(exponent) ? -result : result;
+    if (x.is_zero()) {
+        if (y.sign()) return float128::infinity(y_odd && x.sign());
+        return y_odd ? x : zero;
     }
-
-    // General case: pow(x, y) = exp(y * log(x))
-    return exp(exponent * log(base));
+    if (x.is_inf()) {
+        const bool negative = x.sign() && y_odd;
+        if (y.sign()) return negative ? -zero : zero;
+        return float128::infinity(negative);
+    }
+    if (x.sign() && !y_int) return float128::nan();
+    const bool negative = x.sign() && y_odd;
+    const dd p = log_dd(dd(abs(x))) * y;                // y log|x|
+    float128 r;
+    if (p.hi > float128(11357)) r = inf;
+    else if (p.hi < float128(-11434)) r = zero;
+    else {
+        int k;
+        const dd v = exp_reduce(p, k);
+        r = round_scaled(v, k);
+    }
+    return negative ? -r : r;
 }
 
 
-// Trigonometric functions
+// Trigonometric functions (double-float128, Payne-Hanek reduction, one rounding at the end)
 
-/// @brief Computes the sine of a float128 value.
-/// Use the taylor series.Sin(x) = x - x ^ 3 / 3!+ x ^ 5 / 5!...
-///   1) However first reduce x to between 0..2*PI 
-///   2) Then reduced further to between 0..PI using sin(x+PI)=-Sin(x) or an extra reduction of argument
-///   3) Finally reduced it to a small number using 8*ceil(log(2)*log(precision)) as reduction factor,
-///		using the trisection identity: sin(3x)=3*sin(x)-4*sin(x)^3
-///   4) Then Do the taylor using a coefficient scaling of 5 Taylor terms at a time
-///	  5) Then reverse the reduction factor
-///   The argument reduction is used to reduced the number of Taylor iterations 
-///   and to minimize round off erros and calculation time
-///   sin(0)==0
+/// @brief Computes the sine. |x| is reduced to r = |x| - k pi/2 (Payne-Hanek, exact for every |x|), then
+///        sin or cos of r by Taylor series in double-float128.
 inline float128 sin(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128(0);
-	if (x.is_inf()) return float128::nan(); // sin(Inf) is undefined
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_zero()) return x;
+    if (x.is_inf()) return float128::nan();
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return x;                       // sin x = x (1 - x^2/6): rounds to x
+    int k = 0;
+    dd r(ax);
+    if (ax > float128(0.78539816339744828)) r = reduce_pio2(ax, k);
+    dd v(float128(0));
+    if (k & 1) sincos_dd(r, nullptr, &v); else sincos_dd(r, &v, nullptr);
+    const float128 res = (k & 2) ? -v.hi : v.hi;
+    return x.sign() ? -res : res;
+}
 
-	// Reduce x to the range [-pi, pi] using mod 2pi
-    float128 reduced_x = x;
-    const float128 twopi(float128(2)*FLOAT128_PI);
-    if (abs(x) > twopi)
-        reduced_x = fmod(x, twopi); //*/ reduced_x = float128_mod_2pi(x);
-    if (reduced_x < float128(0)) reduced_x += twopi;
-    // reduced it to [0..2pi]
-	bool flip_sign = false;
-    if (reduced_x < float128(0))
-    {
-        reduced_x = -reduced_x;  // sin(-x) = -sin(x), so flip sign later
-        flip_sign = true;
+/// @brief Computes the cosine (see sin).
+inline float128 cos(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x.is_inf()) return float128::nan();
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return float128(1);             // 1 - x^2/2 rounds to 1
+    int k = 0;
+    dd r(ax);
+    if (ax > float128(0.78539816339744828)) r = reduce_pio2(ax, k);
+    dd v(float128(0));
+    if (k & 1) sincos_dd(r, &v, nullptr); else sincos_dd(r, nullptr, &v);
+    return (k == 1 || k == 2) ? -v.hi : v.hi;           // cos(r + k pi/2): cos r, -sin r, -cos r, sin r
+}
+
+/// @brief Computes the tangent: sin r / cos r, or -cos r / sin r for odd k.
+inline float128 tan(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_zero()) return x;
+    if (x.is_inf()) return float128::nan();
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return x;                       // tan x = x (1 + x^2/3): rounds to x
+    int k = 0;
+    dd r(ax);
+    if (ax > float128(0.78539816339744828)) r = reduce_pio2(ax, k);
+    dd sn(float128(0)), cs(float128(0));
+    sincos_dd(r, &sn, &cs);
+    const float128 res = (k & 1) ? (-(cs / sn)).hi : (sn / cs).hi;
+    return x.sign() ? -res : res;
+}
+
+/// @brief Computes the arcsine: atan(|x| / sqrt((1 - |x|)(1 + |x|))), no cancellation near +-1.
+inline float128 asin(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_zero()) return x;
+    const float128 ax = abs(x);
+    if (ax > float128(1)) return float128::nan();
+    if (ax == float128(1)) return x.sign() ? -pio2_dd().hi : pio2_dd().hi;
+    if (ax < pow2(-60)) return x;                       // asin x = x (1 + x^2/6): rounds to x
+    const dd w = two_sum(float128(1), -ax) * two_sum(float128(1), ax);
+    const float128 r = atan_dd(dd(ax) / dd_sqrt(w)).hi;
+    return x.sign() ? -r : r;
+}
+
+/// @brief Computes the arccosine: 2 atan(sqrt((1 - x)/(1 + x))), accurate near 1 and near -1.
+inline float128 acos(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (abs(x) > float128(1)) return float128::nan();
+    if (x == float128(1)) return float128(0);
+    if (x == float128(-1)) return pi_dd().hi;
+    return dd_ldexp(atan_dd(dd_sqrt(two_sum(float128(1), -x) / two_sum(float128(1), x))), 1).hi;
+}
+
+/// @brief Computes the arctangent: Newton correction of the double atan in double-float128 (pi/2 - atan(1/|x|) above 1).
+inline float128 atan(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_zero()) return x;
+    const float128 ax = abs(x);
+    float128 r;
+    if (ax < pow2(-60)) return x;                       // atan x = x (1 - x^2/3): rounds to x
+    if (ax > pow2(240)) r = pio2_dd().hi;               // pi/2 - 1/x: pi/2 is 0.23 ulp from its rounded value, far from a tie
+    else r = atan_dd(dd(ax)).hi;
+    return x.sign() ? -r : r;
+}
+
+/// @brief Computes the arctangent of y/x in the correct quadrant (C99 Annex F special cases).
+inline float128 atan2(const float128& y, const float128& x) {
+    using namespace float128_detail;
+    if (y.is_nan() || x.is_nan()) return float128::nan();
+    const dd& pi = pi_dd();
+    if (y.is_zero()) {
+        if (x.sign()) return y.sign() ? -pi.hi : pi.hi; // x = -0, x < 0 or -inf: +-pi
+        return y;                                       // x = +0, x > 0 or +inf: +-0
     }
-    // redcued it to [0..pi]
-    if (reduced_x > FLOAT128_PI)
-    {
-        reduced_x -= FLOAT128_PI;
-        flip_sign = !flip_sign;
+    if (y.is_inf()) {
+        float128 r = pio2_dd().hi;
+        if (x.is_inf()) r = x.sign() ? (pi * float128(0.75)).hi : dd_ldexp(pi, -2).hi;
+        return y.sign() ? -r : r;
     }
-    // reduced it from [0..pi] -> [0..pi/2]
-    const float128 half(0.5);
-
-    if (reduced_x > FLOAT128_PI*half)
-        reduced_x = FLOAT128_PI - reduced_x;
-    
-    const float128 c3(3);
-    const float128 c4(4);
-
-    // Now use the trisection identity sin(3x)=3*sin(x)-4*sin(x)^3
-	// until argument is less than 0.1 for faster Taylor series convergence
-	// k is the number of times we reduced the argument. The redcued_x is now in the range of [0..pi/2];
-    // using double for the log is fine here. k = ceil(log(ratio)/ log(3.0));
-	// max k will max be 3. meaning we will perform zero, one, two or three reductions
-    const double ratio = double(reduced_x) / 0.1;
-    const int k = (ratio > 1) ? int(ceil(log(ratio) / log(3.0))) : 0;
-    if( k>0 )
-        reduced_x /= float128(pow(3, k));
-
-	// Use Taylor series expansion for small x
-	float128 term = reduced_x;  // First term: x^1 / 1!
-	float128 result = term;
-	const float128 x_squared = reduced_x * reduced_x;
-	for (int n = 3; ; n+=2) { // Typically loop 8 to 10 times before float128 termination criteria is satisfied
-		term = -term * x_squared / float128(n * (n -1)); // (-1)^(n/2)*x^n / n!
-        if (result == result + term) {
-           break;
-        }  
-        result += term;    
-	}
-
-    // Reverse argument reductions
-    for (int i=k; i > 0; --i)
-        result *= (c3 - c4 * result*result);
-    if(flip_sign)
-		result = -result;  // sin(-x) = -sin(x)
-	return result;
-}
-
-/// @brief Computes the cosine of a float128 value.
-/// Use the cos(x)=sqrt(1+sin(x)^2)
-///	This is faster than a Taylor series of cos(x) since sin(x) usually is faster and more accurate thatn the corresponding Taylor series of cos(x)
-float128 cos(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128(1);
-	if (x.is_inf()) return float128::nan(); // cos(Inf) is undefined
-
-    // Reduce x to the range [0, 2pi] using mod 2pi
-    float128 reduced_x = x;
-    const float128 twopi(float128(2) * FLOAT128_PI);
-    if (abs(x) > twopi)
-        reduced_x = fmod(x, twopi); // reduced_x = float128_mod_2pi(x);
-    if (reduced_x < float128(0)) reduced_x += twopi;
-    const float128 sinx(sin(reduced_x));
-    // after reducing x into [0,2pi)
-    // How many half-pi's fit into reduced_x?
-    const float128 half_pi = FLOAT128_PI * float128(0.5);
-    float128 qf = reduced_x / half_pi;    // in [0,4)
-    const int      quad = int(trunc(qf)); // 0,1,2,3
-    // quad == 0 -> x_rd  [0,pi/2)
-    // quad == 1 -> x_rd  [pi/2,pi)
-    // quad == 2 -> x_rd  [pi,3pi/2)
-    // quad == 3 -> x_rd  [3pi/2,2pi)
-    const float128 c1(1);
-    float128 cosx = c1 - sinx * sinx; // rounding can this make cosx dip to a small negative number
-    if (cosx < float128(0)) cosx = float128(0); 
-    cosx = sqrt(cosx);
-    if(quad==1||quad == 2)
-       cosx = -cosx;
-    return cosx;
-}
-
-/// @brief Computes the tangent of a float128 value.
-///   Use the identity tan(x)=Sin(x)/Sqrt(1-Sin(x)^2)
-///   However first reduce x to between 0..2PI so we can check for domain error
-///	 tan(0)==0
-///  
-float128 tan(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128(0);
-	if (x.is_inf()) return float128::nan(); // tan(Inf) is undefined
-
-    // Reduce x to the range [0, 2pi] using mod 2pi
-    float128 reduced_x = x;
-    const float128 twopi(float128(2) * FLOAT128_PI);
-    if (abs(x) > twopi)
-        reduced_x = fmod(x, twopi); // reduced_x = float128_mod_2pi(x);
-    if (reduced_x < float128(0)) reduced_x += twopi;
-
-    const float128 half_pi(FLOAT128_PI * float128(0.5));
-    if (reduced_x==half_pi || reduced_x == FLOAT128_PI * float128(1.5))
-    {
-        errno = ERANGE;
-        return reduced_x!=half_pi ? -float128::infinity() : float128::infinity();
+    if (x.is_zero()) return y.sign() ? -pio2_dd().hi : pio2_dd().hi;
+    if (x.is_inf()) {
+        if (x.sign()) return y.sign() ? -pi.hi : pi.hi;
+        return float128(y.sign(), 0, uint128(0));
     }
-    float128 qf = reduced_x / half_pi;    // in [0,4)
-    const int      quad = int(trunc(qf)); // 0,1,2,3
-    // quad == 0 -> x_rd  [0,pi/2)
-    // quad == 1 -> x_rd  [pi/2,pi)
-    // quad == 2 -> x_rd  [pi,3pi/2)
-    // quad == 3 -> x_rd  [3pi/2,2pi)
-    float128 tanx = sin(reduced_x);
-    const float128 c1(1);
-    if (quad==0 || quad == 3)
-        tanx /= sqrt(c1-tanx*tanx);
-    else
-        tanx /= -sqrt(c1 - tanx * tanx);
-	return tanx;
+    const float128 ay = abs(y), ax = abs(x);
+    if (!x.sign() && ay < ldexp(ax, -120)) return y / x;   // atan t = t (1 - t^2/3): the rounded quotient
+    dd a = ay <= ax ? atan_dd(dd(ay) / dd(ax)) : pio2_dd() - atan_dd(dd(ax) / dd(ay));
+    if (x.sign()) a = pi - a;
+    return y.sign() ? -a.hi : a.hi;
 }
 
-/// @brief Computes the arcsine of a float128 value.
-///   Use a Taylor series until their is no more change in the result
-///   asin(x) == x + x^3/(2*3)+(1*3)x^5/(2*4*5)+(1*3*5)x^7/(2*4*6*7)....
-///   Use argument reduction via the identity arcsin(x)=2arcsin(x)/(sqrt(2)*sqrt(1+sqrt(1-x*x)))
-///	  Note: asin(0)==0, asin(1)==PI/2, asin(-1)==-PI/2
-float128 asin(const float128& x) {
-    // Handle special cases
-    if (x.is_nan()) return float128::nan();
-    if (x.is_zero()) return float128(0);
-    if (x.is_inf() || abs(x) > float128(1)) {
-        errno = EDOM; // Domain error for asin outside [-1, 1]
-        return float128::nan();
-    }
-    // More shortcuts
-    const float128 c1(1);
-    if( abs(x) == c1 ) {
-        return x > float128(0) ? FLOAT128_PI * float128(0.5) : -FLOAT128_PI * float128(0.5);
-	}
-    const bool negative = x.sign();
-    float128 reduced_x(abs(x));
-	// Now the argument is in the range (0..1)
-    // Use argument reduction: asin(x) = 2 * asin(x / sqrt(2)*sqrt(c1 + sqrt(1 - x^2)))
-	// until argument is less than 0.1 for faster convergence
-    // in worst case we would need a maximum of 4 reduction to get the number < 0.1
-    const float128 sqrt2 = sqrt(float128(2));
-    int k=0;
-    for(; reduced_x>float128(0.1);++k)
-        reduced_x /= sqrt2*sqrt(c1 + sqrt(c1-reduced_x*reduced_x));
+/// Hyperbolic functions (double-float128, one rounding at the end)
 
-    // Use Taylor series expansion for small x
-    float128 term = reduced_x;  // First term: x/1
-    float128 result = term;
-    for (int n = 3; ; n += 2) { // Typically loop 8 to 10 times before float128 termination criteria is satisfied
-        const float128 uconst((n - 2) * (n - 2));
-        const float128 lconst(n * (n - 1));
-        term *= uconst * reduced_x * reduced_x / lconst; 
-        if (result == result + term) {
-            break;      // break when no change in the value
-        }
-        result += term;
-    }
-    // Reverse argument reduction
-    result *= float128(pow(2, k));
-    if(negative)  // handle sign if the original x < 0
-		result = -result;  // asin(-x) = -asin(x)
-    return result;
-}
-
-/// @brief Computes the arccosine of a float128 value.
-///  Use the identity Arccos(x)=PI/2 - Arcsin(x) or ArcCos(x)=0.5*PI-ArcSin(x)
-///  Shortcut arccos(-1)==PI and arccos(1)==0 and arccos(0)=PI/2
-///
-float128 acos(const float128& x) {
-    // Handle special cases
-    if (x.is_nan()) return float128::nan();
-    if (x.is_zero()) return FLOAT128_PI * float128(0.5);
-    if (x.is_inf() || abs(x) > float128(1)) {
-        errno = EDOM; // Domain error for acos outside [-1, 1]
-        return float128::nan();
-    }
-    // More shortcuts
-    const float128 c1(1);
-    if( abs(x) == c1 ) 
-        return x > float128(0) ? float128(0) : FLOAT128_PI;
-    return FLOAT128_PI * float128(0.5) - asin(x);
-}
-
-/// @brief Computes the arctangent of a float128 value.
-/// Use the identity atan(x) = asin(x / sqrt(1 + x^2))
-float128 atan(const float128& x) {
-	// Handle special cases
-	if (x.is_nan()) return float128::nan();
-	if (x.is_zero()) return float128(0);
-	if (x.is_inf()) return x > float128(0) ? float128::infinity(false) : float128::infinity(true); // atan(+Inf) = pi/2, atan(-Inf) = -pi/2
-	
-	// Use the identity atan(x) = asin(x / sqrt(1 + x^2))
-    float128 result = asin(x / sqrt(float128(1) + x * x));
-    
-	return result;
-}
- 
-/// @brief Computes the arctangent of a float128 value with two arguments (atan2).
-float128 atan2(const float128& y, const float128& x) {
-	// Handle special cases
-	if (y.is_nan() || x.is_nan()) return float128::nan();
-	if (x.is_zero() && y.is_zero()) return float128::nan(); // atan2(0, 0) is undefined
-	if (x.is_zero()) return y > float128(0) ? float128::infinity(false) : float128::infinity(true); // atan2(y, 0) = pi/2 or -pi/2
-	
-    // Use atan(y/x) and adjust based on quadrant
-	float128 angle = atan(y / x);
-	if (x < float128(0)) {
-		angle += (y >= float128(0)) ? float128(FLOAT128_PI) : float128(-FLOAT128_PI);
-	}
-	return angle;
-}
-
-
-/// Hyperbolic functions
-
-/// @brief Computes the sinh of a float128 value.
-///   Use a taylor series until their is no more change in the result
-///   sinh(x) == x + x^3/3!+x^5/5!+....
-///   Use argument reduction via sinh(3x)=sinh(x)(3+4sinh^2(x))
-/// sinh(0)==0
+/// @brief Computes the hyperbolic sine.
+/// @details |x| <= 1: (e + e/(e+1))/2 with e = expm1(|x|) (no cancellation); |x| < 80: (E - 1/E)/2;
+///          above: e^|x|/2 scaled without intermediate overflow.
 inline float128 sinh(const float128& x) {
-    // Handle special cases
-    if (x.is_nan()) return float128::nan();
-    if (x.is_zero()) return float128(0);
-    if (x.is_inf()) return float128::nan(); // sin(Inf) is undefined
-
-    // Large magnitude of x
-    if (abs(x) <= float128(8)) {
-        // Large-x: use exp(x) definition
-        //       sinh(x) = 0.5(e^x - e^(-x))
-        //       handles x >> 1 efficiently
-		const float128 exp_x = exp(x);
-        return (exp_x - float128(1) / exp_x) * float128(0.5);
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_inf() || x.is_zero()) return x;
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return x;                       // sinh x = x (1 + x^2/6): rounds to x
+    float128 r;
+    if (ax > float128(11358)) r = float128::infinity();
+    else if (ax >= float128(80)) {                      // e^-2|x| is below 2^-230 relative
+        int k;
+        const dd v = exp_reduce(dd(ax), k);
+        r = round_scaled(v, k - 1);
     }
-
-    // Reduce x to the range > 0
-    float128 reduced_x = x;
-    bool flip_sign = false;
-    if (reduced_x < float128(0))
-    {
-        reduced_x = -reduced_x;  // sinh(-x) = -sinh(x), so flip sign later
-        flip_sign = true;
+    else if (ax <= float128(1)) {
+        const dd e = expm1_dd(dd(ax));
+        r = dd_ldexp(e + e / (e + dd(float128(1))), -1).hi;
     }
-
-    const float128 c3(3);
-    const float128 c4(4);
-
-    // Now use the trisection identity sinh(3x)=3*sinh(x)+4*sinh(x)^3
-    // until argument is less than 0.1 for faster Taylor series convergence
-    // k is the number of times we reduced the argument. 
-    // using double for the log is fine here. k = ceil(log(ratio)/ log(3.0));
-    const double ratio = double(reduced_x) / 0.1;
-    const int k = (ratio > 1) ? int(ceil(log(ratio) / log(3.0))) : 0;
-    if (k > 0)
-        reduced_x /= float128(pow(3, k));
-
-    // Use Taylor series expansion for small x
-    float128 term = reduced_x;  // First term: x^1 / 1!
-    float128 result = term;
-    const float128 x_squared = reduced_x * reduced_x;
-    for (int n = 3; ; n += 2) { // Typically loop 8 to 10 times before float128 termination criteria is satisfied
-        term *= x_squared / float128(n * (n - 1)); // (n/2)*x^n / n!
-        if (result == result + term) {
-            break;
-        }
-        result += term;
+    else {
+        int k;
+        const dd v = exp_reduce(dd(ax), k);
+        const dd E = dd_ldexp(v, k);
+        r = dd_ldexp(E - dd(float128(1)) / E, -1).hi;
     }
-
-    // Reverse argument reductions
-    for (int i = k; i > 0; --i)
-        result *= (c3 + c4 * result * result);
-    if (flip_sign)
-        result = -result;  // sinh(-x) = -sinh(x)
-    return result;
+    return x.sign() ? -r : r;
 }
 
-/// @brief Computes the cosh of a float128 value.
-///   Use a taylor series until their is no more change in the result
-///   cosh(x) == 1 + x^2/2!+x^4/4!+....
-///   Use argument reduction via cosh(3x)=cosh(x)(4cosh^2(x)-3)	
-///	 cosh(0)==1
+/// @brief Computes the hyperbolic cosine: (E + 1/E)/2, and e^|x|/2 scaled for |x| >= 80.
 inline float128 cosh(const float128& x) {
-    // Handle special cases
-    if (x.is_nan()) return float128::nan();
-    if (x.is_zero()) return float128(1);
-    if (x.is_inf()) return float128::nan(); // sin(Inf) is undefined
-
-    // Large magnitude of x
-    if (abs(x) <= float128(8)) {
-        // Large-x: use exp(x) definition
-        //       cosh(x) = 0.5(e^x + e^(-x))
-        //       handles x >> 1 efficiently
-		const float128 exp_x = exp(x);
-        return (exp_x + float128(1) / exp_x) * float128(0.5);
-    }
-
-    // Reduce x to the range to > 0
-    float128 reduced_x = x;
-    if (reduced_x < float128(0))
-    {
-        reduced_x = -reduced_x;  // cosh(-x) = +cosh(x)
-    }
-
-    const float128 c3(3);
-    const float128 c4(4);
-
-    // Now use the trisection identity cosh(3x)=cosh(x)(4Cosh^2(x)-3)
-    // until argument is less than 0.1 for faster Taylor series convergence
-    // k is the number of times we reduced the argument. 
-    // using double for the log is fine here. k = ceil(log(ratio)/ log(3.0));
-    const double ratio = double(reduced_x) / 0.1;
-    const int k = (ratio > 1) ? int(ceil(log(ratio) / log(3.0))) : 0;
-    if (k > 0)
-        reduced_x /= float128(pow(3, k));
-
-    // Use Taylor series expansion for small x
-    float128 term = float128(1);  // First term: x^0 / 0!
-    float128 result = term;
-    const float128 x_squared = reduced_x * reduced_x;
-    for (int n = 2; ; n += 2) { // Typically loop 8 to 10 times before float128 termination criteria is satisfied
-        term *= x_squared / float128(n * (n - 1)); // (n/2)*x^n / n!
-        if (result == result + term) {
-            break;
-        }
-        result += term;
-    }
-
-    // Reverse argument reductions
-    for (int i = k; i > 0; --i)
-        result *= (c4 * result * result-c3);
-
-    return result;
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x.is_inf()) return float128::infinity();
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return float128(1);             // 1 + x^2/2 rounds to 1
+    if (ax > float128(11358)) return float128::infinity();
+    int k;
+    const dd v = exp_reduce(dd(ax), k);
+    if (ax >= float128(80)) return round_scaled(v, k - 1);   // e^-2|x| is below 2^-230 relative
+    const dd E = dd_ldexp(v, k);
+    return dd_ldexp(E + dd(float128(1)) / E, -1).hi;
 }
 
-/// @brief Computes the tanh of a float128 value.
-/// Description:
-///	tanh = (exp(x)-exp(-x))/(exp(x)+exp(-x))=(e^(2x)-1/(e^(2x)+1)
-///	tanh(0)==0
-/// 
+/// @brief Computes the hyperbolic tangent: e/(e + 2) with e = expm1(2|x|); +-1 for |x| >= 40.
 inline float128 tanh(const float128& x) {
-    // Handle special cases
-    if (x.is_nan()) return float128::nan();
-    if (x.is_zero()) return float128(0);
-    if (x.is_inf()) return x > float128(0) ? float128(1) : float128(-1); // tanh(+Inf) = 1, tanh(-Inf) = -1
-
-    float128 result = exp(x);
-	const float128 c1(1);
-    result *= result; // square it
-    result = (result - c1) / (result + c1);
-    return result;
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_zero()) return x;
+    if (x.is_inf()) return float128(x.sign() ? -1 : 1);
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return x;                       // tanh x = x (1 - x^2/3): rounds to x
+    if (ax >= float128(40)) return float128(x.sign() ? -1 : 1);   // 1 - tanh is below 2^-114
+    const dd e = expm1_pos(ax + ax);
+    const float128 r = (e / (e + dd(float128(2)))).hi;
+    return x.sign() ? -r : r;
 }
 
-
-/// @brief Inverse hyperbolic sine: asinh(x) = ln( x + sqrt(x^2 + 1) )
-static inline float128 asinh(const float128& x) {
-    using std::abs;
-    if (x.is_nan())  return float128::nan();
-    if (x.is_inf())  return x;            // asinh(+-infinity)=+-infinity
-    if (x.is_zero()) return float128(0);
-
-    float128 ax = abs(x);
-
-    // For very small |x|, sinh^-1(x) ~ x + x^3/6 + ...; avoid cancelation:
-    const float128 ASINH_TAYLOR_LIMIT = float128(ldexp(1.0, -8));
-    if (ax < ASINH_TAYLOR_LIMIT) {
-        // Taylor: x + x^3/6 + x^5/40 + ...
-        float128 term = x, sum = x;
-        float128 x2 = x * x;
-        for (int n = 1; ; ++n) {
-            // term_{n+1} = term_n * x^2 * (2n?1)/(2n+1)
-            term = term * x2 * float128((2 * n - 1)) / float128((2 * n + 1));
-            if (sum == sum + term) break;
-            sum += term;
-        }
-        return sum;
+/// @brief Inverse hyperbolic sine: log1p(|x| + x^2/(1 + sqrt(1 + x^2))) (no cancellation), log(2|x|) for |x| > 2^60.
+inline float128 asinh(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_inf() || x.is_zero()) return x;
+    const float128 ax = abs(x);
+    if (ax < pow2(-60)) return x;                       // asinh x = x (1 - x^2/6): rounds to x
+    dd r(float128(0));
+    if (ax > pow2(60))
+        r = log_dd(dd(ax)) + ln2_dd();                  // the next term 1/(4x^2) is below 2^-122
+    else {
+        const dd a(ax), a2 = two_prod(ax, ax);
+        r = log1p_dd(a + a2 / (dd(float128(1)) + dd_sqrt(a2 + dd(float128(1)))));
     }
-
-    // General: ln( x + sqrt(x^2 + 1) )
-    float128 inside = sqrt(x * x + float128(1));
-    float128 sum = x + inside;
-    return log(sum);
+    return x.sign() ? -r.hi : r.hi;
 }
 
-/// @brief Inverse hyperbolic cosine: acosh(x) = ln( x + sqrt(x^2 - 1) )
-static inline float128 acosh(const float128& x) {
-    using std::sqrt;
-
-    // Handle special cases:
-    if (x.is_nan())   return float128::nan();
-    if (x < float128(1)) {
-        // acosh undefined for x<1
-        errno = ERANGE;
-        return float128::nan();
-    }
-    if (x.is_inf())   return float128::infinity(false); // acosh(+infinity)=+infinity
-    if (x == float128(1)) return float128(0);           // acosh(1)=0
-
-    // Compute sqrt(x^2 - 1) in a stable way:
-    // For very large x, sqrt(x^2 - 1) ~ x - 1/(2x), so x+sqrt~2x
-    float128 x2m1 = x * x - float128(1);
-    float128 root = sqrt(x2m1);
-
-    // acosh(x) = ln( x + sqrt(x^2 - 1) )
-    return log(x + root);
+/// @brief Inverse hyperbolic cosine: log1p(t + sqrt(t (t + 2))) with t = x - 1 (accurate near 1), log(2x) for x > 2^60.
+inline float128 acosh(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan()) return x;
+    if (x < float128(1)) return float128::nan();
+    if (x.is_inf()) return x;
+    if (x == float128(1)) return float128(0);
+    if (x > pow2(60))
+        return (log_dd(dd(x)) + ln2_dd()).hi;           // the next term -1/(4x^2) is below 2^-122
+    const dd t = two_sum(x, float128(-1));
+    return log1p_dd(t + dd_sqrt(t * (t + dd(float128(2))))).hi;
 }
 
-
-/// @brief Inverse hyperbolic tangent: atanh(x) = 0.5 * ln((1 + x)/(1 ? x))
-static inline float128 atanh(const float128& x) {
-    using std::abs;
-    if (x.is_nan())  return float128::nan();
-    if (abs(x) >= float128(1)) {
-        // atanh(+-1) = +-infinity; |x|>1 -> NaN
-        errno = ERANGE;
-        return (x == float128(1)) ? float128::infinity(false)
-            : (x == float128(-1)) ? -float128::infinity()
-            : float128::nan();
-    }
-    if (x.is_zero()) return float128(0);
-
-    // For tiny x, atanh(x) ~ x + x^3/3 + ...
-    const float128 ATANH_TAYLOR_LIMIT = float128(ldexp(1.0, -8));
-    float128 ax = abs(x);
-    if (ax < ATANH_TAYLOR_LIMIT) {
-        float128 term = x, sum = x;
-        float128 x2 = x * x;
-        for (int n = 1; ; ++n) {
-            // term_{n+1} = term_n * x^2 * n/(n+0.5)
-            term = term * x2 * float128(n) / float128(2 * n + 1);
-            if (sum == sum + term) break;
-            sum += term;
-        }
-        return sum;
-    }
-
-    // General: 0.5 * ln((1+x)/(1?x))
-    float128 num = float128(1) + x;
-    float128 den = float128(1) - x;
-    return float128(0.5) * log(num / den);
+/// @brief Inverse hyperbolic tangent: log1p(2|x|/(1 - |x|))/2.
+inline float128 atanh(const float128& x) {
+    using namespace float128_detail;
+    if (x.is_nan() || x.is_zero()) return x;
+    const float128 ax = abs(x);
+    if (ax > float128(1)) return float128::nan();
+    if (ax == float128(1)) return float128::infinity(x.sign());
+    if (ax < pow2(-60)) return x;                       // atanh x = x (1 + x^2/3): rounds to x
+    const dd a(ax);
+    const dd r = dd_ldexp(log1p_dd(dd_ldexp(a, 1) / two_sum(float128(1), -ax)), -1);
+    return x.sign() ? -r.hi : r.hi;
 }
 
 
@@ -2548,8 +2507,8 @@ namespace std {
 
         // --- precision --------------------------------------------------------
         static constexpr int digits = 113;  // bits of precision
-        static constexpr int digits10 = 34;   // floor(digits*log10(2))
-        static constexpr int max_digits10 = 35;   // ceil(1+digits*log10(2))
+        static constexpr int digits10 = 33;   // floor((digits - 1) * log10(2))
+        static constexpr int max_digits10 = 36;   // ceil(1 + digits * log10(2))
         static constexpr int radix = 2;    // binary
 
         // --- epsilon & rounding ------------------------------------------------
@@ -2562,18 +2521,28 @@ namespace std {
             return float128(false, 0, uint128(1));
         }
         static constexpr float_denorm_style has_denorm = denorm_present;
+        // --- exponent range: 2^(min_exponent - 1) = FLOAT128_MIN, 2^max_exponent > FLOAT128_MAX
+        static constexpr int min_exponent = -16381;
+        static constexpr int max_exponent = 16384;
+        static constexpr int min_exponent10 = -4931;
+        static constexpr int max_exponent10 = 4932;
         static constexpr bool             has_denorm_loss = false;
 
         // --- infinities and NaNs ----------------------------------------------
         static constexpr bool has_infinity = true;
         static constexpr bool has_quiet_NaN = true;
         static constexpr bool has_signaling_NaN = true;
+        static float128 infinity()      noexcept { return float128::infinity(); }
+        static float128 quiet_NaN()     noexcept { return float128::nan(); }
+        static float128 signaling_NaN() noexcept { return float128(false, 0x7FFF, uint128(1)); }
         static constexpr float_round_style round_style = round_to_nearest;
 
         // --- signedness --------------------------------------------------------
         static constexpr bool is_signed = true;
         static constexpr bool is_integer = false;
         static constexpr bool is_exact = false;
+        static constexpr bool is_bounded = true;
+        static constexpr bool is_modulo = false;
 
         // --- IEEE-754 flags ----------------------------------------------------
         static constexpr bool is_iec559 = true;

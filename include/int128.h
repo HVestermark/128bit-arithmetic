@@ -9,7 +9,7 @@
  *******************************************************************************
  *
  *
- *                       Copyright (c) 2025
+ *                       Copyright (c) 2025-2026
  *                       Henrik Vestermark
  *                       Denmark
  *
@@ -39,12 +39,19 @@
  * 01.02    HVE/18-JUL-2025 COnverted to be using two's complement representation
  * 01.03    HVE/20-Jul-2025 Added narrow_cast() template function to allow casting to smaller integral types
  * 01.04    HVE/09-Aug-2025 add numeric_limits<int128> support and henerally clean up of the code
+ * 01.05    HVE/19-Nov-2026 Fixed operator< (and >, <=, >=), which gave the wrong answer when both operands were negative.
+ *                          Fixed operator>> for negative values (shift 0 below -2^64 and shifts 65..127).
+ *                          Fixed the binary gcd loop (it could loop about a/b times).
+ *                          The constructors from char, short, int, long, long long and their unsigned versions are one
+ *                          template, so the header also compiles where long is int64_t (Linux, macOS).
+ *                          int128(int64_t) no longer negates the argument (undefined for INT64_MIN).
+ *                          Conversion to double and float is correctly rounded (through uint128).
  * End of Change Record
  * --------------------------------------------------------------------------
 */
 
 /* define version string */
-static char _VINT128_[] = "@(#)int128.h 01.04 -- Copyright (C) Henrik Vestermark";
+[[maybe_unused]] static char _VINT128_[] = "@(#)int128.h 01.05 -- Copyright (C) Henrik Vestermark";
 
 #include <iostream>
 #include <iomanip>
@@ -52,6 +59,7 @@ static char _VINT128_[] = "@(#)int128.h 01.04 -- Copyright (C) Henrik Vestermark
 #include <cstdint>
 #include <string>
 #include <sstream>
+#include <type_traits>
 #include "uint128.h"
 
 /// @brief Signed 128-bit integer class implemented using two's complement.
@@ -66,44 +74,28 @@ private:
         return (~x) + uint128(1);
     }
 
+    /// @brief int128 from any integral type through int64_t or uint64_t.
+    template <typename T>
+    static constexpr int128 from_integral(T v) {
+        if constexpr (std::is_signed_v<T>) return int128(int64_t(v));
+        else return int128(uint64_t(v));
+    }
+
 public:
     /// @brief Default constructor initializes to 0.
     explicit constexpr int128() : value(0) {}
 
-    /// @brief Constructor from int64_t.
-    constexpr int128(int64_t v) {
-        if (v >= 0)
-            value = uint128(uint64_t(v));
-        else
-            value = negate(uint128(uint64_t(-v)));
-    }
+    /// @brief Constructor from int64_t (sign extended to 128 bits).
+    constexpr int128(int64_t v) : value(v < 0 ? ~uint64_t(0) : uint64_t(0), uint64_t(v)) {}
 
     /// @brief Constructor from uint64_t.
     explicit constexpr int128(uint64_t v) : value(v) {}
 
-    /// @brief Constructor from signed char
-    explicit constexpr int128(signed char v) : int128(int64_t(v)) {}
-
-    /// @brief Constructor from unsigned char
-    explicit constexpr int128(unsigned char v) : int128(uint64_t(v)) {}
-
-    /// @brief Constructor from short
-    explicit constexpr int128(short v) : int128(int64_t(v)) {}
-
-    /// @brief Constructor from unsigned short
-    explicit constexpr int128(unsigned short v) : int128(uint64_t(v)) {}
-
-    /// @brief Constructor from int
-    explicit constexpr int128(int v) : int128(int64_t(v)) {}
-
-    /// @brief Constructor from unsigned int
-    explicit constexpr int128(unsigned int v) : int128(uint64_t(v)) {}
-
-    /// @brief Constructor from long
-    explicit constexpr int128(long v) : int128(int64_t(v)) {}
-
-    /// @brief Constructor from unsigned long
-    explicit constexpr int128(unsigned long v) : int128(uint64_t(v)) {}
+    /// @brief Constructor from the other integral types: char, short, int, long, long long and their unsigned versions.
+    /// @details One template instead of a constructor per type: long is the same type as int64_t on Linux and macOS,
+    ///          and long long is on Windows, so separate constructors would be duplicates on one of them.
+    template <typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, int64_t> && !std::is_same_v<T, uint64_t>, int> = 0>
+    explicit constexpr int128(T v) : int128(from_integral(v)) {}
 
     /// @brief Constructor from internal raw uint128.
     explicit constexpr int128(const uint128& raw) : value(raw) {}
@@ -147,11 +139,14 @@ public:
 	explicit operator uint128() const{ return value; }
 
     /// @brief Convert to float (explicit).
-    /// @return Floating-point approximation with sign (24-bit precision).
-    explicit operator float() const { return static_cast<float>(to_double()); }
+    /// @return The value rounded to nearest float (ties to even).
+    explicit operator float() const {
+        const float mag = (is_negative() ? negate(value) : value).to_float();
+        return is_negative() ? -mag : mag;
+    }
 
     /// @brief Convert to double (explicit).
-    /// @return Floating-point approximation with sign (53-bit precision).
+    /// @return The value rounded to nearest double (ties to even).
     explicit operator double() const { return to_double(); }
 
     /// @brief Convert to double internally.
@@ -227,20 +222,13 @@ public:
     int128 operator>>(int shift) const {
         if (shift >= 128)
             return is_negative() ? int128(uint128(0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL)) : int128(0);
-
-        uint128 shifted = value >> shift;
-
+        if (shift <= 0)
+            return *this;
         if (!is_negative())
-            return int128(shifted);
-
-        // Fill the high bits with 1s for arithmetic shift
-        uint64_t new_high = shifted.high();
-        if (shift >= 64)
-            new_high = 0xFFFFFFFFFFFFFFFFULL;
-        else
-            new_high |= (~0ULL << (64 - shift));
-
-        return int128(uint128(new_high, shifted.low()));
+            return int128(value >> shift);
+        // Arithmetic shift of a negative value: shift the complement (non-negative) and complement back,
+        // so all vacated bits are 1
+        return int128(~((~value) >> shift));
     }
 
     /// @brief Bitwise AND operator.
@@ -330,7 +318,7 @@ public:
         bool b_neg = rhs.is_negative();
         if (a_neg != b_neg)
             return a_neg;
-        return a_neg ? rhs.value < value : value < rhs.value;
+        return value < rhs.value;   // same sign: two's complement order is the unsigned order
     }
 
     /// @brief Greater-than operator.
@@ -430,12 +418,16 @@ inline int128 gcd(const int128& a, const int128& b) {
     ua >>= ua.ctz();
     ub >>= ub.ctz();
 
+    // Both are odd. The difference of two odd numbers is even: remove its trailing zeros.
     while (ua != ub) {
-        if (ua > ub)
+        if (ua > ub) {
             ua -= ub;
-        else
+            ua >>= ua.ctz();
+        }
+        else {
             ub -= ua;
-        ub >>= ub.ctz();
+            ub >>= ub.ctz();
+        }
     }
 
     ua <<= shift; 
